@@ -207,6 +207,9 @@ pub struct ShortcutsConfig {
     pub screenshot: String,
     pub region: String,
     pub selection: String,
+    /// Capture the foreground window and send it immediately with a
+    /// "solve this problem" prompt — no typing needed.
+    pub solve: String,
 }
 
 impl Default for ShortcutsConfig {
@@ -216,17 +219,19 @@ impl Default for ShortcutsConfig {
             screenshot: "Alt+Shift+Q".into(),
             region: "Ctrl+Alt+Q".into(),
             selection: "Ctrl+Shift+Q".into(),
+            solve: "Ctrl+Alt+S".into(),
         }
     }
 }
 
 impl ShortcutsConfig {
-    pub fn all(&self) -> [(&'static str, &str); 4] {
+    pub fn all(&self) -> [(&'static str, &str); 5] {
         [
             ("open", &self.open),
             ("screenshot", &self.screenshot),
             ("region", &self.region),
             ("selection", &self.selection),
+            ("solve", &self.solve),
         ]
     }
 }

@@ -129,10 +129,9 @@ Default shortcuts:
 | Alt + Shift + Q | Open with active-window screenshot |
 | Ctrl + Alt + Q | Select screen region and ask |
 | Ctrl + Shift + Q | Ask about selected text |
+| Ctrl + Alt + S | Solve this problem: capture the foreground window and send it at once with a solve prompt |
 | Escape | Dismiss assistant |
-| Ctrl + Enter | Submit prompt |
-| Ctrl + Shift + N | Start new conversation |
-| Ctrl + L | Clear current conversation |
+| Enter | Submit prompt (Shift + Enter inserts a newline) |
 | Ctrl + V | Paste text or image |
 
 All shortcuts must be configurable. Detect shortcut conflicts and report them clearly.

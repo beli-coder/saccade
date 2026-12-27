@@ -14,6 +14,8 @@ pub enum HotkeyKind {
     Screenshot,
     Region,
     SelectText,
+    /// Capture the foreground window and immediately ask the model to solve it.
+    Solve,
 }
 
 #[derive(Debug)]

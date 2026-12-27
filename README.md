@@ -51,6 +51,7 @@ Global shortcuts (configurable in Settings, applied after a restart):
 | `Alt+Shift+Q` | Capture the current window and open Saccade with it attached |
 | `Ctrl+Alt+Q` | Start the region selector, then open Saccade with the crop attached |
 | `Ctrl+Shift+Q` | Take the selected text from the foreground window into the prompt |
+| `Ctrl+Alt+S` | **Solve this problem**: capture the foreground window, start a fresh conversation, and send it right away with a solve prompt — answer streams without any typing |
 
 **Start with Windows** is a checkbox in Settings → Appearance. It writes the standard per-user Run entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Saccade`) pointing at the executable that is running, with `--hidden`, so sign-in starts the app in the tray with no window and `Alt+Q` opens it instantly. There is no Windows service, no admin rights, and no scheduled task; unchecking removes the entry. To remove the app entirely: quit it from the tray, delete the exe, and optionally delete `%APPDATA%\Saccade` (config, chats, notes, logs, encrypted key).
 

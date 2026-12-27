@@ -29,6 +29,9 @@ pub const API_KEY_SECRET: &str = "backend_api_key";
 const INPUT_ID: &str = "saccade-input";
 const MAX_TOOL_ROUNDS: usize = 4;
 const MAX_ATTACHMENTS: usize = 4;
+/// Sent automatically by the "solve this problem" hotkey together with the
+/// captured screenshot.
+const SOLVE_PROMPT: &str = "Solve this problem. Show the steps clearly, then state the final answer. If part of the problem is unreadable, say what you read instead of guessing.";
 
 enum UiEvent {
     Platform(PlatformEvent),
@@ -139,6 +142,7 @@ impl SaccadeApp {
             (HotkeyKind::Screenshot, &config.shortcuts.screenshot),
             (HotkeyKind::Region, &config.shortcuts.region),
             (HotkeyKind::SelectText, &config.shortcuts.selection),
+            (HotkeyKind::Solve, &config.shortcuts.solve),
         ] {
             match crate::shortcuts::parse_shortcut(text) {
                 Ok(sc) => shortcuts.push((kind, sc)),
@@ -298,6 +302,22 @@ impl SaccadeApp {
                     HotkeyKind::Region => {
                         self.hide_window(ctx);
                         win::spawn_region_selector();
+                    }
+                    HotkeyKind::Solve => {
+                        // One keystroke: fresh conversation, capture the window
+                        // that had focus, ask, and send — no typing.
+                        self.prev_window = Some(h.prev_hwnd);
+                        self.new_conversation(ctx);
+                        self.show_window(ctx);
+                        self.attach_window_capture(h.prev_hwnd, h.prev_app.as_deref());
+                        if self.attachments.is_empty() {
+                            // Capture failed: leave the prompt in the box so the
+                            // user can retry or attach something else.
+                            self.input = SOLVE_PROMPT.to_string();
+                        } else {
+                            self.input = SOLVE_PROMPT.to_string();
+                            self.send(ctx);
+                        }
                     }
                     HotkeyKind::SelectText => {
                         match win::capture_selected_text() {
@@ -949,6 +969,8 @@ impl SaccadeApp {
                         ui.text_edit_singleline(&mut d.shortcuts.region);
                         ui.label("Capture selected text");
                         ui.text_edit_singleline(&mut d.shortcuts.selection);
+                        ui.label("Solve this problem (capture window, ask, send immediately)");
+                        ui.text_edit_singleline(&mut d.shortcuts.solve);
                     });
 
                     ui.collapsing("System prompt", |ui| {

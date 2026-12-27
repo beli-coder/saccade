@@ -515,6 +515,7 @@ fn hotkey_id(kind: HotkeyKind) -> i32 {
         HotkeyKind::Screenshot => 2,
         HotkeyKind::Region => 3,
         HotkeyKind::SelectText => 4,
+        HotkeyKind::Solve => 5,
     }
 }
 
@@ -524,6 +525,7 @@ fn kind_from_id(id: i32) -> Option<HotkeyKind> {
         2 => Some(HotkeyKind::Screenshot),
         3 => Some(HotkeyKind::Region),
         4 => Some(HotkeyKind::SelectText),
+        5 => Some(HotkeyKind::Solve),
         _ => None,
     }
 }
