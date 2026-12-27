@@ -241,11 +241,14 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
 
 /// Drop the oldest messages until the prompt fits `budget` tokens. The newest
 /// exchange is always kept. Removes whole turns (up to the next user message) so
-/// that an assistant tool call is never orphaned.
+/// that an assistant tool call is never orphaned; a single remaining turn is
+/// never split, even if it alone exceeds the budget.
 pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32) {
     let mut total = estimate_messages_tokens(messages);
-    while total > budget && messages.len() > 1 {
+    while total > budget {
         // Find where the next user message starts; drop everything before it.
+        // When no later user message exists, everything left belongs to the
+        // current turn: keep it intact rather than orphaning tool calls.
         let next_user = messages.iter().skip(1).position(|m| m.role == Role::User);
         match next_user {
             Some(rel) => {
@@ -254,15 +257,80 @@ pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32) {
                 total -= estimate_messages_tokens(&removed);
             }
             None => {
-                // Only one turn left: keep the last message, drop the rest.
-                let last = messages.pop().unwrap();
-                messages.clear();
-                messages.push(last);
                 break;
             }
         }
     }
 }
+
+/// Extra instruction appended when tools are on. Small local models often
+/// answer from memory or describe a calculation instead of calling the tool;
+/// this reminder is kept short so it does not crowd the context.
+pub const TOOLS_ACTIVE_NOTE: &str = "\n\nTOOLS ARE ENABLED for this request. To call a tool, emit the tool call and stop; its result arrives next. Use `calculator` or `math` instead of doing math in your head, and call `capture_screen` or a research tool when the request depends on the screen or on external facts. For a chart, write a ```saccade-plot fenced JSON block.";
+
+/// Full system prompt for one request: the user's configured prompt, the
+/// tools reminder when tools are advertised, and the research addendum.
+pub fn build_system_prompt(base: &str, tools_enabled: bool, mode: crate::config::SearchMode) -> String {
+    let mut prompt = base.trim_end().to_string();
+    if tools_enabled {
+        prompt.push_str(TOOLS_ACTIVE_NOTE);
+    }
+    prompt.push_str(crate::research::prompt_addendum(mode));
+    prompt
+}
+
+/// Token estimate for an OpenAI `tools` array (serialized schema text).
+pub fn estimate_tools_tokens(tools: &[Value]) -> u32 {
+    let text = serde_json::to_string(tools).unwrap_or_default();
+    estimate_tokens_text(&text)
+}
+
+/// Cap oversized tool results before they go back to the model. Research
+/// pages and file reads can be thousands of characters; a small context
+/// window would otherwise be filled by a single tool message.
+pub fn truncate_tool_outputs(messages: &mut [ChatMessage], max_chars: usize) {
+    for m in messages.iter_mut() {
+        if m.role == Role::Tool && m.content.chars().count() > max_chars {
+            let mut cut: String = m.content.chars().take(max_chars).collect();
+            cut.push_str("\n…[tool output truncated to fit the context window]");
+            m.content = cut;
+        }
+    }
+}
+
+/// Build the messages that are actually sent for one request: drop old turns
+/// until the conversation fits the configured context after reserving room
+/// for the answer, the system prompt and the tool schemas.
+///
+/// Returns the trimmed copy and whether anything was dropped.
+pub fn trim_for_request(
+    messages: &[ChatMessage],
+    context_tokens: u32,
+    max_tokens: u32,
+    system_prompt: &str,
+    tools: Option<&[Value]>,
+) -> (Vec<ChatMessage>, bool) {
+    let reserved = estimate_tokens_text(system_prompt)
+        + tools.map(estimate_tools_tokens).unwrap_or(0)
+        + REQUEST_SAFETY_TOKENS;
+    let budget = context_tokens
+        .saturating_sub(max_tokens)
+        .saturating_sub(reserved)
+        .max(128);
+    let mut out = messages.to_vec();
+    let before = out.len();
+    trim_to_budget(&mut out, budget);
+    // A single huge tool result can still exceed what is left of the budget:
+    // cap each tool message at a few characters per remaining token.
+    let cap_chars = (budget as usize).saturating_mul(3).clamp(600, 12_000);
+    truncate_tool_outputs(&mut out, cap_chars);
+    let dropped = out.len() != before;
+    (out, dropped)
+}
+
+/// Tokens kept free for chat-template overhead, token-estimate error and
+/// framing, in addition to the answer budget.
+pub const REQUEST_SAFETY_TOKENS: u32 = 192;
 
 /// Convert our messages plus a system prompt into OpenAI chat-completions JSON.
 pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Value> {
@@ -461,5 +529,66 @@ mod tests {
         let api = messages_to_api("", &msgs);
         assert_eq!(api.len(), 1);
         assert_eq!(api[0]["role"], "tool");
+    }
+
+    #[test]
+    fn system_prompt_includes_tool_note_and_research_addendum() {
+        use crate::config::SearchMode;
+        let basic = build_system_prompt("Base prompt.", false, SearchMode::Offline);
+        assert_eq!(basic, "Base prompt.");
+        let tools = build_system_prompt("Base prompt.", true, SearchMode::Offline);
+        assert!(tools.starts_with("Base prompt."));
+        assert!(tools.contains("TOOLS ARE ENABLED"));
+        let research = build_system_prompt("Base prompt.", true, SearchMode::Research);
+        assert!(research.contains("RESEARCH MODE IS ON"));
+        assert!(research.contains("[S1]"));
+    }
+
+    #[test]
+    fn trim_to_budget_keeps_the_current_turn_intact() {
+        // One user turn with an assistant tool call and its result: never split.
+        let mut a = ChatMessage::assistant("");
+        a.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "calculator".into(), arguments: "{}".into() },
+        });
+        let mut msgs = vec![ChatMessage::user("big turn"), a.clone(), ChatMessage::tool("c1", "42")];
+        trim_to_budget(&mut msgs, 1);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn trim_for_request_drops_old_turns_but_keeps_system_and_latest() {
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(ChatMessage::user(format!("question {i} {}", "detail ".repeat(40))));
+            msgs.push(ChatMessage::assistant(format!("answer {i} {}", "more ".repeat(40))));
+        }
+        // 1608 tokens of history; with a 640-token answer budget and the safety
+        // reserve, a 2000-token window cannot hold all 12 exchanges.
+        let (out, trimmed) = trim_for_request(&msgs, 2000, 640, "system prompt", None);
+        assert!(trimmed);
+        assert!(out.len() < msgs.len());
+        // The newest exchange is always present.
+        assert_eq!(out.last().unwrap().content, msgs.last().unwrap().content);
+        assert_eq!(out[0].role, Role::User);
+        let api = messages_to_api("system prompt", &out);
+        assert_eq!(api[0]["role"], "system");
+    }
+
+    #[test]
+    fn trim_for_request_caps_huge_tool_outputs() {
+        let msgs = vec![
+            ChatMessage::user("read it"),
+            ChatMessage::tool("c1", "x".repeat(50_000)),
+        ];
+        let (out, _) = trim_for_request(&msgs, 2048, 256, "sys", None);
+        let tool = out.iter().find(|m| m.role == Role::Tool).unwrap();
+        assert!(tool.content.chars().count() <= 12_000);
+        assert!(tool.content.ends_with("[tool output truncated to fit the context window]"));
     }
 }

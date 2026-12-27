@@ -1,9 +1,13 @@
 //! Small, permission-controlled local tools.
 //!
-//! Every tool except the calculator requires explicit user confirmation in the UI.
-//! There is no shell execution and no network access.
+//! Pure math (`calculator`, `math`, optional `sympy`), `capture_screen` and
+//! `open_url` run without a prompt (owner decisions 2026-12-27); every other
+//! local tool requires explicit confirmation in the UI. There is no shell
+//! execution.
 
 pub mod calc;
+pub mod linalg;
+pub mod symbolic;
 pub mod sympy;
 
 use std::path::{Path, PathBuf};
@@ -39,7 +43,26 @@ impl ToolContext {
 }
 
 /// OpenAI `tools` array advertised to a capable local backend.
+///
+/// `sympy` is only advertised when the user configured a Python interpreter:
+/// without one the call would always fail, and the built-in `math` tool covers
+/// the common symbolic work.
+pub fn specs_for(tools: &crate::config::ToolsConfig) -> Vec<Value> {
+    let mut v = base_specs();
+    if !tools.python_path.trim().is_empty() {
+        v.push(sympy_spec());
+    }
+    v
+}
+
+/// Every tool spec including optional ones (tests and back-compat).
 pub fn specs() -> Vec<Value> {
+    let mut v = base_specs();
+    v.push(sympy_spec());
+    v
+}
+
+fn base_specs() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
@@ -56,31 +79,21 @@ pub fn specs() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
-                "name": "sympy",
-                "description": "Exact symbolic math with SymPy (local, deterministic). ALWAYS use this instead of guessing for: symbolic differentiation, indefinite or definite integration, solving equations and systems, simplifying/factoring/expanding, limits, Taylor series, substituting values, and matrix algebra (det, inverse, rref, rank, eigenvalues, eigenvectors, transpose, trace, nullspace, charpoly, multiply, power, linear solve). Write expressions in SymPy syntax: use * for multiplication and ** or ^ for powers, e.g. 'sin(x)*exp(x)' or 'x**2 - 5*x + 6'; an equation is 'lhs = rhs'.",
+                "name": "math",
+                "description": "Exact symbolic and linear-algebra math, pure Rust and local. Use instead of guessing for: simplifying/expanding polynomials, differentiation, polynomial integration and numeric definite integrals, solving linear and quadratic equations, substitution, exact evaluation, and matrices (det, inverse, rref, rank, transpose, trace, multiply, power, linsolve). Write expressions plainly: 3*x^2 + 2*x (or 3x^2 + 2x), sin(x), x^2 - 5*x + 6 = 0. Matrices as [[1,2],[3,4]].",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "operation": {
-                            "type": "string",
-                            "enum": ["simplify", "expand", "factor", "apart", "differentiate", "integrate", "limit", "series", "solve", "substitute", "matrix"]
-                        },
-                        "expression": {"type": "string", "description": "Math expression, or for solve one equation such as 'x**2 - 4 = 0'."},
-                        "equations": {"type": "array", "items": {"type": "string"}, "description": "For solve of a system: equations such as ['x + y = 3', 'x - y = 1'], or expressions that equal zero."},
-                        "variable": {"type": "string", "description": "Variable for calculus operations (default x)."},
-                        "variables": {"type": "array", "items": {"type": "string"}, "description": "Variables for solve, e.g. ['x', 'y']."},
-                        "order": {"type": "integer", "description": "Derivative order (differentiate, default 1) or number of terms (series, default 6)."},
-                        "lower": {"type": "string", "description": "Lower bound for a definite integral, e.g. '0' or '-pi/2'."},
-                        "upper": {"type": "string", "description": "Upper bound for a definite integral, e.g. 'pi' or 'oo'."},
-                        "point": {"type": "string", "description": "Point for limit or series; use 'oo' for infinity. Required for limit."},
-                        "direction": {"type": "string", "enum": ["+", "-"], "description": "One-sided limit direction."},
-                        "domain": {"type": "string", "enum": ["complex", "real"], "description": "Assume variables are real when 'real' (default complex)."},
-                        "substitutions": {"type": "object", "description": "For substitute: variable -> value, e.g. {\"x\": \"2\"}."},
-                        "numeric": {"type": "boolean", "description": "For substitute: evaluate numerically."},
-                        "matrix": {"type": "string", "description": "Matrix for matrix operations as rows, e.g. '[[1,2],[3,4]]'."},
-                        "matrix_b": {"type": "string", "description": "Second matrix or vector for multiply / linsolve."},
-                        "matrix_op": {"type": "string", "enum": ["det", "inverse", "rref", "rank", "eigenvals", "eigenvects", "transpose", "trace", "nullspace", "rowspace", "columnspace", "charpoly", "adjugate", "multiply", "power", "linsolve"]},
-                        "power": {"type": "integer", "description": "Integer exponent for matrix_op 'power'."}
+                        "operation": {"type": "string", "enum": ["simplify", "expand", "differentiate", "integrate", "solve", "substitute", "evaluate", "matrix"]},
+                        "expression": {"type": "string", "description": "Expression such as '3*x^2 + 2*x', 'sin(x)*cos(x)', or 'x^2 - 5*x + 6' for solve."},
+                        "variable": {"type": "string", "description": "Variable for calculus/solve/substitute (default x)."},
+                        "lower": {"type": "string", "description": "Lower bound for a definite integral, e.g. '0' or 'pi'."},
+                        "upper": {"type": "string", "description": "Upper bound for a definite integral, e.g. '3' or 'pi'."},
+                        "value": {"type": "string", "description": "Replacement expression for substitute."},
+                        "matrix": {"type": "string", "description": "Matrix as [[1,2],[3,4]] for matrix operations."},
+                        "matrix_b": {"type": "string", "description": "Second matrix or right-hand-side vector [1,2] for matrix multiply/linsolve."},
+                        "matrix_op": {"type": "string", "enum": ["det", "inverse", "rref", "rank", "transpose", "trace", "multiply", "power", "linsolve"]},
+                        "power": {"type": "integer", "description": "Exponent for matrix_op power."}
                     },
                     "required": ["operation"]
                 }
@@ -114,7 +127,7 @@ pub fn specs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "open_url",
-                "description": "Open an http or https URL in the default browser.",
+                "description": "Open any web page (http or https URL) in the default browser. Runs without a confirmation prompt.",
                 "parameters": {
                     "type": "object",
                     "properties": {"url": {"type": "string"}},
@@ -183,7 +196,7 @@ pub fn specs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "capture_screen",
-                "description": "Capture the screen (the monitor under the mouse cursor) as an image and return it, so you can see what the user is looking at. Call this when the user's request depends on what is on their screen — for example 'what does this error mean', 'what's on my screen', 'look at this', or anything referring to something visible — and the request does not already include a screenshot. The user sees an Allow/Deny prompt before the screen is captured; never call it speculatively or more than once per request.",
+                "description": "Capture the screen (the monitor under the mouse cursor) as an image and return it, so you can see what the user is looking at. Call this when the user's request depends on what is on their screen — for example 'what does this error mean', 'what's on my screen', 'look at this', or anything referring to something visible — and the request does not already include a screenshot. Saccade hides its own window before the capture, so the image shows the screen without Saccade. Never call it speculatively or more than once per request.",
                 "parameters": {
                     "type": "object",
                     "properties": {}
@@ -193,13 +206,51 @@ pub fn specs() -> Vec<Value> {
     ]
 }
 
+fn sympy_spec() -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "sympy",
+                "description": "Exact symbolic math with SymPy (local, deterministic). ALWAYS use this instead of guessing for: symbolic differentiation, indefinite or definite integration, solving equations and systems, simplifying/factoring/expanding, limits, Taylor series, substituting values, and matrix algebra (det, inverse, rref, rank, eigenvalues, eigenvectors, transpose, trace, nullspace, charpoly, multiply, power, linear solve). Write expressions in SymPy syntax: use * for multiplication and ** or ^ for powers, e.g. 'sin(x)*exp(x)' or 'x**2 - 5*x + 6'; an equation is 'lhs = rhs'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "operation": {
+                            "type": "string",
+                            "enum": ["simplify", "expand", "factor", "apart", "differentiate", "integrate", "limit", "series", "solve", "substitute", "matrix"]
+                        },
+                        "expression": {"type": "string", "description": "Math expression, or for solve one equation such as 'x**2 - 4 = 0'."},
+                        "equations": {"type": "array", "items": {"type": "string"}, "description": "For solve of a system: equations such as ['x + y = 3', 'x - y = 1'], or expressions that equal zero."},
+                        "variable": {"type": "string", "description": "Variable for calculus operations (default x)."},
+                        "variables": {"type": "array", "items": {"type": "string"}, "description": "Variables for solve, e.g. ['x', 'y']."},
+                        "order": {"type": "integer", "description": "Derivative order (differentiate, default 1) or number of terms (series, default 6)."},
+                        "lower": {"type": "string", "description": "Lower bound for a definite integral, e.g. '0' or '-pi/2'."},
+                        "upper": {"type": "string", "description": "Upper bound for a definite integral, e.g. 'pi' or 'oo'."},
+                        "point": {"type": "string", "description": "Point for limit or series; use 'oo' for infinity. Required for limit."},
+                        "direction": {"type": "string", "enum": ["+", "-"], "description": "One-sided limit direction."},
+                        "domain": {"type": "string", "enum": ["complex", "real"], "description": "Assume variables are real when 'real' (default complex)."},
+                        "substitutions": {"type": "object", "description": "For substitute: variable -> value, e.g. {\"x\": \"2\"}."},
+                        "numeric": {"type": "boolean", "description": "For substitute: evaluate numerically."},
+                        "matrix": {"type": "string", "description": "Matrix for matrix operations as rows, e.g. '[[1,2],[3,4]]'."},
+                        "matrix_b": {"type": "string", "description": "Second matrix or vector for multiply / linsolve."},
+                        "matrix_op": {"type": "string", "enum": ["det", "inverse", "rref", "rank", "eigenvals", "eigenvects", "transpose", "trace", "nullspace", "rowspace", "columnspace", "charpoly", "adjugate", "multiply", "power", "linsolve"]},
+                        "power": {"type": "integer", "description": "Integer exponent for matrix_op 'power'."}
+                    },
+                    "required": ["operation"]
+                }
+            }
+        })
+}
+
 /// Whether a tool call must be confirmed by the user before running.
 pub fn requires_confirmation(name: &str) -> bool {
     // calculator and sympy are pure local math: read-only and side-effect free.
     // capture_screen and the web-research tools are also unprompted (owner
     // decision, 2026-12-27): the screen grab stays local and the research tools
     // only read public web pages.
-    !matches!(name, "calculator" | "sympy" | "capture_screen")
+    // open_url is also unprompted (owner decision 2026-12-27: "allow it to open
+    // any webpage"); it only launches the default browser on an http(s) URL.
+    !matches!(name, "calculator" | "math" | "sympy" | "capture_screen" | "open_url")
         && !crate::research::is_research_tool(name)
 }
 
@@ -213,6 +264,16 @@ pub fn display_call(name: &str, arguments: &str) -> String {
                     (None, Some(mop), op) => format!("{} {mop}", op.unwrap_or("?")),
                     _ => str_arg(&v, "operation").unwrap_or("sympy").to_string(),
                 }),
+                "math" => match str_arg(&v, "operation") {
+                    Some(op) => Some(match str_arg(&v, "matrix_op") {
+                        Some(mop) => format!("{op} {mop}"),
+                        None => match str_arg(&v, "expression") {
+                            Some(expr) => format!("{op} {expr}"),
+                            None => op.to_string(),
+                        },
+                    }),
+                    None => None,
+                },
                 "open_app" => str_arg(&v, "name").map(|s| s.to_string()),
                 "open_path" | "read_text_file" => str_arg(&v, "path").map(|s| s.to_string()),
                 "open_url" => str_arg(&v, "url").map(|s| s.to_string()),
@@ -244,8 +305,9 @@ pub fn execute(ctx: &ToolContext, name: &str, arguments: &str) -> Result<String,
         "calculator" => {
             let expr = str_arg(&args, "expression").ok_or("missing `expression`")?;
             let v = calc::eval(expr)?;
-            Ok(format!("{expr} = {}", calc::format_result(v)))
+            Ok(format!("{expr} = {}", calc::format_val(&v)))
         }
+        "math" => symbolic::execute_tool(&args),
         "sympy" => sympy::execute_tool(ctx, &args),
         "open_app" => {
             let app = str_arg(&args, "name").ok_or("missing `name`")?;
@@ -505,14 +567,52 @@ mod tests {
         let (ctx, dir) = temp_ctx("calc");
         let out = execute(&ctx, "calculator", r#"{"expression":"2+2*2"}"#).unwrap();
         assert_eq!(out, "2+2*2 = 6");
+        let out = execute(&ctx, "calculator", r#"{"expression":"1/3 + 1/6"}"#).unwrap();
+        assert_eq!(out, "1/3 + 1/6 = 0.5");
+        let out = execute(&ctx, "calculator", r#"{"expression":"sqrt(-4)"}"#).unwrap();
+        assert_eq!(out, "sqrt(-4) = 2i");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn math_tool_handles_algebra_and_matrices() {
+        let (ctx, dir) = temp_ctx("math");
+        let out = execute(&ctx, "math", r#"{"operation":"differentiate","expression":"x^3","variable":"x"}"#).unwrap();
+        assert_eq!(out, "d/dx (x^3) = 3*x^2");
+        let out = execute(&ctx, "math", r#"{"operation":"solve","expression":"x^2 - 5*x + 6 = 0","variable":"x"}"#).unwrap();
+        assert_eq!(out, "x = 2 or x = 3");
+        let out = execute(&ctx, "math", r#"{"operation":"matrix","matrix_op":"det","matrix":"[[1,2],[3,4]]"}"#).unwrap();
+        assert!(out.contains("-2"), "{out}");
+        let out = execute(&ctx, "math", r#"{"operation":"matrix","matrix_op":"linsolve","matrix":"[[2,1],[1,-1]]","matrix_b":"[5,1]"}"#).unwrap();
+        assert_eq!(out, "x = 2; y = 1");
+        assert!(execute(&ctx, "math", r#"{"operation":"solve","expression":"sin(x) = 0"}"#).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sympy_is_only_advertised_when_python_is_configured() {
+        let tools = crate::config::ToolsConfig::default();
+        let names = |t: &crate::config::ToolsConfig| -> Vec<String> {
+            specs_for(t)
+                .iter()
+                .filter_map(|v| v["function"]["name"].as_str().map(|s| s.to_string()))
+                .collect()
+        };
+        let default_names = names(&tools);
+        assert!(!default_names.contains(&"sympy".to_string()));
+        assert!(default_names.contains(&"math".to_string()));
+        let mut with_python = tools.clone();
+        with_python.python_path = "python".into();
+        assert!(names(&with_python).contains(&"sympy".to_string()));
     }
 
     #[test]
     fn calculator_needs_no_confirmation_others_do() {
         assert!(!requires_confirmation("calculator"));
         assert!(!requires_confirmation("sympy"));
-        assert!(requires_confirmation("open_url"));
+        assert!(!requires_confirmation("math"));
+        // Owner decision 2026-12-27: opening any webpage runs without a prompt.
+        assert!(!requires_confirmation("open_url"));
         assert!(requires_confirmation("read_text_file"));
         assert!(requires_confirmation("create_note"));
     }

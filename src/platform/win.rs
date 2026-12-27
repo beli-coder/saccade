@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -23,6 +24,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{Capture, HotkeyEvent, HotkeyKind, PlatformEvent};
+use crate::logging;
 use crate::shortcuts::{format_shortcut, Shortcut};
 
 type Callback = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
@@ -508,6 +510,9 @@ pub fn spawn_region_selector() {
 // ---------------------------------------------------------------------------
 
 const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
+const HOTKEY_RETRY_TIMER: usize = 1;
+const HOTKEY_MAX_ATTEMPTS: u32 = 10;
+static HOTKEY_RETRIES: Mutex<Vec<(HotkeyKind, Shortcut, u32)>> = Mutex::new(Vec::new());
 
 fn hotkey_id(kind: HotkeyKind) -> i32 {
     match kind {
@@ -591,6 +596,15 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 prev_app,
             }));
             match kind {
+                HotkeyKind::Open => {
+                    // Restore/raise from this thread immediately. When the app
+                    // window is minimized the UI thread may not be frame-
+                    // rendering, so waiting for the next frame can leave it
+                    // minimized (and the hotkey looks like it did nothing).
+                    if !bring_own_window_to_front() {
+                        logging::warn("hotkey fired but Saccade's window could not be raised");
+                    }
+                }
                 HotkeyKind::Region => spawn_region_selector(),
                 HotkeyKind::SelectText => {
                     std::thread::spawn(|| {
@@ -599,6 +613,38 @@ unsafe extern "system" fn hotkey_wnd_proc(
                     });
                 }
                 _ => {}
+            }
+            0
+        }
+        WM_TIMER if wparam == HOTKEY_RETRY_TIMER => {
+            let mut list = HOTKEY_RETRIES.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain_mut(|entry| {
+                let (kind, sc, attempts) = entry;
+                let ok = RegisterHotKey(
+                    hwnd,
+                    hotkey_id(*kind),
+                    sc.modifiers() | MOD_NOREPEAT,
+                    sc.vk,
+                );
+                if ok != 0 {
+                    logging::info(&format!(
+                        "global shortcut {} registered after retry",
+                        format_shortcut(sc)
+                    ));
+                    return false;
+                }
+                *attempts += 1;
+                if *attempts >= HOTKEY_MAX_ATTEMPTS {
+                    dispatch(PlatformEvent::Notice(format!(
+                        "Global shortcut {} is already in use by another application. Change it in Settings.",
+                        format_shortcut(sc)
+                    )));
+                    return false;
+                }
+                true
+            });
+            if list.is_empty() {
+                KillTimer(hwnd, HOTKEY_RETRY_TIMER);
             }
             0
         }
@@ -674,6 +720,7 @@ pub fn spawn_platform_thread(
             return;
         }
 
+        let mut retries: Vec<(HotkeyKind, Shortcut, u32)> = Vec::new();
         for (kind, sc) in &shortcuts {
             let ok = RegisterHotKey(
                 hwnd,
@@ -682,11 +729,19 @@ pub fn spawn_platform_thread(
                 sc.vk,
             );
             if ok == 0 {
-                dispatch(PlatformEvent::Notice(format!(
-                    "Global shortcut {} is already in use by another application. Change it in Settings.",
+                // Another process (or a previous instance still exiting at
+                // sign-in) may hold the combination briefly: retry a few times
+                // before reporting a conflict.
+                logging::warn(&format!(
+                    "global shortcut {} busy at startup; retrying",
                     format_shortcut(sc)
-                )));
+                ));
+                retries.push((*kind, *sc, 0));
             }
+        }
+        if !retries.is_empty() {
+            *HOTKEY_RETRIES.lock().unwrap_or_else(|e| e.into_inner()) = retries;
+            SetTimer(hwnd, HOTKEY_RETRY_TIMER, 2000, None);
         }
 
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -1095,6 +1150,31 @@ fn find_own_window() -> HWND {
     ctx.found
 }
 
+/// Hide Saccade's window immediately with Win32, wait until it is really
+/// invisible, then flush the desktop compositor so a following screen capture
+/// cannot contain Saccade's own window. The egui `Visible(false)` viewport
+/// command is applied asynchronously and was the reason captures still showed
+/// Saccade.
+pub fn hide_own_window_now() -> bool {
+    unsafe {
+        let hwnd = find_own_window();
+        if hwnd.is_null() {
+            return false;
+        }
+        ShowWindow(hwnd, SW_HIDE);
+        for _ in 0..60 {
+            if IsWindowVisible(hwnd) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = DwmFlush();
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = DwmFlush();
+        true
+    }
+}
+
 /// Bring Saccade's own window to the foreground and give it keyboard focus.
 /// Returns true when it ends up as the foreground window.
 pub fn force_foreground_own_window() -> bool {
@@ -1104,24 +1184,50 @@ pub fn force_foreground_own_window() -> bool {
             return false;
         }
         let fg = GetForegroundWindow();
-        if fg == hwnd {
+        if fg == hwnd && IsIconic(hwnd) == 0 {
             return true;
         }
         let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
         let cur_tid = GetCurrentThreadId();
         let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        // A synthetic Alt press gives this process the right to call
+        // SetForegroundWindow even when another app currently owns the
+        // foreground and the foreground lock would otherwise be refused.
+        keybd_event(VK_MENU as u8, 0, 0, 0);
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
         if IsIconic(hwnd) != 0 {
+            // SW_RESTORE un-minimizes and activates the window.
             ShowWindow(hwnd, SW_RESTORE);
         } else {
             ShowWindow(hwnd, SW_SHOW);
         }
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            // Last-resort activation path used by the shell/task switcher.
+            SwitchToThisWindow(hwnd, 1);
+        }
         if attached {
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
         GetForegroundWindow() == hwnd
     }
+}
+
+/// Restore and activate Saccade's window. Safe to call from any thread in
+/// this process — notably the hotkey thread, which does not depend on the UI
+/// thread rendering a frame before the window can come back from minimized.
+pub fn bring_own_window_to_front() -> bool {
+    force_foreground_own_window()
 }
 
 /// Is a FastFlowLM process (`flm.exe` or similar) already running?

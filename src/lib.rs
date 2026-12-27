@@ -9,10 +9,13 @@
 
 pub mod attachments;
 pub mod chat;
+pub mod citations;
 pub mod config;
 pub mod flm;
+pub mod latex;
 pub mod logging;
 pub mod math;
+pub mod plot_spec;
 pub mod provider;
 pub mod research;
 pub mod shortcuts;

@@ -376,6 +376,11 @@ const SUBSCRIPTS: &[(char, char)] = &[
     ('s', 'ₛ'), ('t', 'ₜ'), ('u', 'ᵤ'), ('v', 'ᵥ'), ('x', 'ₓ'),
 ];
 
+/// Public lookup for the LaTeX symbol table (used by the layout renderer).
+pub fn symbol_name(name: &str) -> Option<&'static str> {
+    symbol(name)
+}
+
 fn symbol(name: &str) -> Option<&'static str> {
     Some(match name {
         "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" => "ε",

@@ -2,7 +2,7 @@
 //! (global hotkeys, tray, region selector, selected text) and streaming
 //! responses from the local OpenAI-compatible backend.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use serde_json::Value;
 
 use crate::attachments;
 use crate::chat::{ChatMessage, Conversation, ImageAttachment, Role, ToolCall};
 use crate::config::{self, Config, ScreenshotFormat, ThemeMode};
 use crate::logging;
-use crate::math;
 use crate::platform::{HotkeyKind, PlatformEvent};
 use crate::platform::win;
 use crate::provider::{ChatParams, Provider, ProviderEvent, build_api_messages, build_payload};
@@ -239,6 +239,8 @@ struct SaccadeApp {
     api_key_draft: String,
     show_history: bool,
     md_cache: CommonMarkCache,
+    /// Source id → URL, collected from research tool outputs ([S1] … https://…).
+    sources: HashMap<String, String>,
     queued_tools: VecDeque<ToolCall>,
     pending_confirm: Option<ToolCall>,
     awaiting_async_tool: Option<ToolCall>,
@@ -282,6 +284,7 @@ impl SaccadeApp {
 
         // Global hotkeys + tray live on a dedicated Win32 message thread.
         let mut shortcuts = Vec::new();
+        let mut shortcut_errors = Vec::new();
         for (kind, text) in [
             (HotkeyKind::Open, &config.shortcuts.open),
             (HotkeyKind::Screenshot, &config.shortcuts.screenshot),
@@ -291,8 +294,13 @@ impl SaccadeApp {
         ] {
             match crate::shortcuts::parse_shortcut(text) {
                 Ok(sc) => shortcuts.push((kind, sc)),
-                Err(e) => eprintln!("shortcut {text}: {e}"),
+                Err(e) => shortcut_errors.push(format!(
+                    "Shortcut `{text}` is invalid ({e}); that hotkey is not registered. Fix it in Settings."
+                )),
             }
+        }
+        for msg in &shortcut_errors {
+            logging::warn(msg);
         }
         let tx_platform = tx.clone();
         let ctx_platform = ctx.clone();
@@ -325,6 +333,12 @@ impl SaccadeApp {
             status = Some(format!("Hotkeys/tray unavailable: {e}"));
             // A hidden start with no tray would be unreachable; show the window.
             start_visible = true;
+        } else {
+            // Surface misconfigured shortcuts in the window instead of only
+            // printing to a console that a GUI app does not have.
+            for msg in shortcut_errors {
+                win::dispatch(PlatformEvent::Notice(msg));
+            }
         }
 
         // Bring the window to the front when a second launch asks the running
@@ -359,6 +373,7 @@ impl SaccadeApp {
             api_key_draft: api_key.unwrap_or_default(),
             show_history: false,
             md_cache: CommonMarkCache::default(),
+            sources: HashMap::new(),
             queued_tools: VecDeque::new(),
             pending_confirm: None,
             awaiting_async_tool: None,
@@ -819,6 +834,10 @@ impl SaccadeApp {
     fn show_window(&mut self, ctx: &egui::Context) {
         self.visible = true;
         self.focus_input = true;
+        // A minimized window must be explicitly un-minimized; Visible(true) and
+        // Focus alone leave it in the taskbar, so the hotkey looked dead while
+        // the keystroke fell through to whatever app had focus.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         // Windows can refuse SetForegroundWindow from a process that did not
@@ -962,20 +981,9 @@ impl SaccadeApp {
             }
         };
         let b = &self.config.backend;
-        let params = ChatParams {
-            model: b.model.clone(),
-            temperature: b.temperature,
-            max_tokens: b.max_tokens,
-            reasoning_param: b.reasoning_param.clone(),
-            reasoning_on_value: b.reasoning_on_value.clone(),
-            reasoning: b.reasoning,
-            tools: self.config.tools.enabled,
-        };
-        let mut system_prompt = self.config.system_prompt.clone();
-        system_prompt.push_str(crate::research::prompt_addendum(self.config.research.mode));
-        let api_messages = build_api_messages(&system_prompt, &self.conv.messages);
-        let tool_specs = if self.config.tools.enabled {
-            let mut specs = tools::specs();
+        let tools_enabled = self.config.tools.enabled;
+        let tool_specs: Option<Vec<Value>> = if tools_enabled {
+            let mut specs = tools::specs_for(&self.config.tools);
             if self.config.research.mode != config::SearchMode::Offline {
                 specs.extend(crate::research::specs());
             }
@@ -983,6 +991,36 @@ impl SaccadeApp {
         } else {
             None
         };
+        let system_prompt = crate::chat::build_system_prompt(
+            &self.config.system_prompt,
+            tools_enabled,
+            self.config.research.mode,
+        );
+        let (trimmed, dropped) = crate::chat::trim_for_request(
+            &self.conv.messages,
+            b.context_tokens,
+            b.max_tokens,
+            &system_prompt,
+            tool_specs.as_deref(),
+        );
+        if dropped {
+            logging::info(&format!(
+                "context trim: sending {} of {} messages ({} tokens budget)",
+                trimmed.len(),
+                self.conv.messages.len(),
+                b.context_tokens
+            ));
+        }
+        let params = ChatParams {
+            model: b.model.clone(),
+            temperature: b.temperature,
+            max_tokens: b.max_tokens,
+            reasoning_param: b.reasoning_param.clone(),
+            reasoning_on_value: b.reasoning_on_value.clone(),
+            reasoning: b.reasoning,
+            tools: tools_enabled,
+        };
+        let api_messages = build_api_messages(&system_prompt, &trimmed);
         let payload = build_payload(&params, api_messages, tool_specs.as_deref());
 
         // Placeholder for the streaming answer (added after the payload is built so
@@ -1122,8 +1160,10 @@ impl SaccadeApp {
     }
 
     fn run_screen_capture(&mut self, id: String, ctx: &egui::Context) {
-        // Let DWM finish hiding the window so it is not part of the picture.
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        // Hide synchronously at the Win32 level and flush the compositor: the
+        // queued egui Visible(false) was not applied before the capture, so the
+        // screenshot used to include Saccade's own window.
+        win::hide_own_window_now();
         let cap = win::capture_monitor_at_cursor();
         self.show_window(ctx);
         let result = match cap {
@@ -1172,6 +1212,7 @@ impl SaccadeApp {
             Ok(text) => text,
             Err(e) => format!("Tool error: {e}"),
         };
+        crate::citations::collect_sources(&content, &mut self.sources);
         let msg = if images.is_empty() {
             ChatMessage::tool(id, content)
         } else {
@@ -1579,13 +1620,23 @@ impl SaccadeApp {
                     }
                 }
                 if !msg.content.trim().is_empty() {
-                    render_markdown(ui, &mut self.md_cache, &msg.content);
+                    render_markdown(ui, &mut self.md_cache, &msg.content, &self.sources);
                 } else if msg.tool_calls.is_empty() && self.busy {
                     ui.label(RichText::new("…").weak());
                 }
                 for call in &msg.tool_calls {
                     let summary = call_summary(&call.function.name, &call.function.arguments);
-                    ui.label(RichText::new(format!("Tool: {summary}")).small().weak());
+                    egui::CollapsingHeader::new(RichText::new(format!("Tool: {summary}")).small().weak())
+                        .id_salt(("call", idx, call.id.as_str()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(call.function.arguments.as_str()).small().monospace(),
+                                )
+                                .wrap(),
+                            );
+                        });
                 }
                 if !msg.content.is_empty() {
                     if ui.small_button("Copy").clicked() {
@@ -1610,7 +1661,7 @@ impl SaccadeApp {
                     .id_salt(("tool", idx))
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(content.as_str()).monospace()).wrap());
+                        render_markdown(ui, &mut self.md_cache, &content, &self.sources);
                     });
                 ui.separator();
             }
@@ -1632,21 +1683,94 @@ fn call_summary(name: &str, arguments: &str) -> String {
 }
 
 fn render_math(ui: &mut egui::Ui, latex: &str, display: bool) {
-    let text = math::latex_to_text(latex);
+    let color = ui.visuals().text_color();
+    let size = if display { 16.0 } else { 13.5 };
     if display {
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(text).monospace());
+            let _ = crate::latex::show_latex(ui, latex, size, color, true);
         });
     } else {
-        ui.label(RichText::new(text).monospace());
+        let _ = crate::latex::show_latex(ui, latex, size, color, false);
     }
 }
 
-fn render_markdown(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
+#[cfg(windows)]
+fn render_plot_block(ui: &mut egui::Ui, code: String) {
+    use egui_plot::{Legend, Line, Plot, PlotPoints};
+    let spec = match crate::plot_spec::PlotSpec::parse(&code) {
+        Ok(s) => s,
+        Err(e) => {
+            ui.label(RichText::new(format!("Chart could not be drawn: {e}")).small().weak());
+            return;
+        }
+    };
+    let id = code.chars().take(48).collect::<String>();
+    if let Some(t) = &spec.title {
+        ui.label(RichText::new(t.as_str()).strong());
+    }
+    let mut plot = Plot::new(("saccade-plot", id))
+        .height(240.0)
+        .allow_zoom(true)
+        .allow_drag(true)
+        .legend(Legend::default());
+    if let Some(x) = &spec.x_label {
+        plot = plot.x_axis_label(x.clone());
+    }
+    if let Some(y) = &spec.y_label {
+        plot = plot.y_axis_label(y.clone());
+    }
+    let colors = [
+        Color32::from_rgb(0x4f, 0x9c, 0xff),
+        Color32::from_rgb(0xff, 0x8c, 0x42),
+        Color32::from_rgb(0x62, 0xc7, 0x6c),
+        Color32::from_rgb(0xe0, 0x6c, 0xe0),
+        Color32::from_rgb(0xe6, 0xc8, 0x4a),
+        Color32::from_rgb(0x4d, 0xd0, 0xe0),
+        Color32::from_rgb(0xe0, 0x5c, 0x5c),
+        Color32::from_rgb(0x9c, 0x8c, 0xe0),
+    ];
+    let series = spec.series.clone();
+    plot.show(ui, |plot_ui| {
+        for (i, s) in series.iter().enumerate() {
+            let pts: Vec<[f64; 2]> = s.points.clone();
+            let name = s.name.clone().unwrap_or_else(|| format!("series {}", i + 1));
+            let mut line = Line::new(name, PlotPoints::from(pts));
+            let color = s
+                .color
+                .as_deref()
+                .and_then(parse_color_hex)
+                .unwrap_or(colors[i % colors.len()]);
+            line = line.stroke(egui::Stroke::new(1.7, color));
+            plot_ui.line(line);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn parse_color_hex(hex: &str) -> Option<Color32> {
+    let h = hex.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn render_markdown(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str, sources: &HashMap<String, String>) {
+    let linked = crate::citations::linkify_citations(text, sources);
     let math_fn: &egui_commonmark::RenderMathFn = &render_math;
-    CommonMarkViewer::new()
-        .render_math_fn(Some(math_fn))
-        .show(ui, cache, text);
+    let mut viewer = CommonMarkViewer::new().render_math_fn(Some(math_fn));
+    #[cfg(windows)]
+    {
+        let plot_fn: &egui_commonmark::RenderCodeBlockFn = &render_plot_block;
+        viewer = viewer
+            .render_codeblock_fn(crate::plot_spec::FENCE_LANGS[0], Some(plot_fn))
+            .render_codeblock_fn(crate::plot_spec::FENCE_LANGS[1], Some(plot_fn));
+    }
+    let _ = &linked;
+    viewer.show(ui, cache, &linked);
 }
 
 impl eframe::App for SaccadeApp {
