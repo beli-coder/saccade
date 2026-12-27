@@ -10,6 +10,7 @@
 pub mod attachments;
 pub mod chat;
 pub mod config;
+pub mod flm;
 pub mod logging;
 pub mod math;
 pub mod provider;
@@ -19,6 +20,7 @@ pub mod sse;
 pub mod store;
 pub mod stream;
 pub mod tools;
+pub mod update;
 
 #[cfg(windows)]
 pub mod app;

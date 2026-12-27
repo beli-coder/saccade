@@ -944,3 +944,211 @@ pub fn pick_image_file() -> Option<std::path::PathBuf> {
         Some(std::path::PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Single instance, hand-over between builds, foreground raising
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicUsize;
+
+/// Named mutex held for the lifetime of the primary instance.
+pub const INSTANCE_MUTEX_NAME: &str = "Local\\SaccadeInstance";
+/// Signalled by a second launch to bring the running window to the front.
+pub const INSTANCE_SHOW_EVENT: &str = "Local\\SaccadeShow";
+/// Signalled by an incoming newer build: the running instance exits so its
+/// executable can be replaced.
+pub const INSTANCE_EXIT_EVENT: &str = "Local\\SaccadeExit";
+
+static INSTANCE_MUTEX: AtomicUsize = AtomicUsize::new(0);
+
+/// Try to become the single Saccade instance. Returns false when another
+/// instance already holds the mutex. Fails open (returns true) if the mutex
+/// cannot be created at all, so a broken Win32 call never blocks startup.
+pub fn acquire_single_instance() -> bool {
+    unsafe {
+        let name = wide(INSTANCE_MUTEX_NAME);
+        let h = CreateMutexW(null_mut(), 0, name.as_ptr());
+        if h.is_null() {
+            return true;
+        }
+        let already = GetLastError() == ERROR_ALREADY_EXISTS;
+        if already {
+            CloseHandle(h);
+            return false;
+        }
+        INSTANCE_MUTEX.store(h as usize, Ordering::SeqCst);
+        true
+    }
+}
+
+/// Signal the running instance: show its window, or exit for replacement.
+pub fn signal_running_instance(exit: bool) {
+    unsafe {
+        let name = wide(if exit { INSTANCE_EXIT_EVENT } else { INSTANCE_SHOW_EVENT });
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+/// Create the show/exit events for this instance and listen for signals in a
+/// background thread. `on_show` runs on the UI thread's behalf via a callback;
+/// an exit signal terminates the process immediately (state is saved as it
+/// happens, so nothing is lost).
+pub fn spawn_instance_listener(on_show: impl Fn() + Send + 'static) {
+    unsafe {
+        let show_name = wide(INSTANCE_SHOW_EVENT);
+        let exit_name = wide(INSTANCE_EXIT_EVENT);
+        let show = CreateEventW(null_mut(), 0, 0, show_name.as_ptr());
+        let exit = CreateEventW(null_mut(), 0, 0, exit_name.as_ptr());
+        if show.is_null() || exit.is_null() {
+            return;
+        }
+        let handles = [show as usize, exit as usize];
+        std::thread::spawn(move || {
+            let handles = [handles[0] as HANDLE, handles[1] as HANDLE];
+            loop {
+                let rc = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+                if rc == WAIT_OBJECT_0 + 1 {
+                    std::process::exit(0);
+                } else if rc == WAIT_OBJECT_0 {
+                    on_show();
+                }
+            }
+        });
+    }
+}
+
+/// Block until process `pid` exits or `timeout_ms` elapses. Returns true if the
+/// process is gone.
+pub fn wait_process_exit(pid: u32, timeout_ms: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(0x0010_0000, 0, pid); // SYNCHRONIZE
+        if h.is_null() {
+            return true; // not running (or no access: treat as gone)
+        }
+        let rc = WaitForSingleObject(h, timeout_ms);
+        CloseHandle(h);
+        rc == WAIT_OBJECT_0
+    }
+}
+
+/// Force-terminate a process (used only when a superseded instance ignores the
+/// exit signal). Returns whether the termination call succeeded.
+pub fn kill_process(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
+struct FindWindowCtx {
+    pid: u32,
+    found: HWND,
+    exact: bool,
+}
+
+unsafe extern "system" fn find_own_window_proc(hwnd: HWND, lparam: isize) -> windows_sys::core::BOOL {
+    unsafe {
+        let ctx = &mut *(lparam as *mut FindWindowCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == crate::APP_NAME {
+                // The real eframe window.
+                ctx.found = hwnd;
+                ctx.exact = true;
+                return 0;
+            }
+            // The tray/hotkey helper is titled "Saccade Hidden Window"; never
+            // mistake it for the visible window.
+            if !ctx.exact && title.contains(crate::APP_NAME) && !title.contains("Hidden") {
+                ctx.found = hwnd;
+            }
+        }
+        1
+    }
+}
+
+fn find_own_window() -> HWND {
+    let mut ctx = FindWindowCtx {
+        pid: unsafe { GetCurrentProcessId() },
+        found: null_mut(),
+        exact: false,
+    };
+    unsafe {
+        EnumWindows(Some(find_own_window_proc), &mut ctx as *mut _ as isize);
+    }
+    ctx.found
+}
+
+/// Bring Saccade's own window to the foreground and give it keyboard focus.
+/// Returns true when it ends up as the foreground window.
+pub fn force_foreground_own_window() -> bool {
+    unsafe {
+        let hwnd = find_own_window();
+        if hwnd.is_null() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
+        let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
+/// Is a FastFlowLM process (`flm.exe` or similar) already running?
+pub fn flm_process_running() -> bool {
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                if name == "flm.exe" || name.starts_with("flm-") || name.starts_with("flm_") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}

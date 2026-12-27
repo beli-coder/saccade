@@ -24,6 +24,7 @@ use crate::secrets;
 use crate::store::ConversationStore;
 use crate::stream::{TextUpdate, apply as apply_text_update};
 use crate::tools::{self, ToolContext};
+use crate::{flm, update};
 
 /// Key under which the optional local-endpoint bearer token is stored.
 pub const API_KEY_SECRET: &str = "backend_api_key";
@@ -45,6 +46,114 @@ enum UiEvent {
         id: String,
         result: Result<String, String>,
     },
+    /// FastFlowLM answered on the backend port: refresh the model list.
+    BackendReady,
+    /// A newer release was downloaded and is ready to be swapped in.
+    UpdateReady { version: String, file: PathBuf },
+    /// Status text from a manual update check.
+    UpdateStatus(String),
+    /// Background status notice (FastFlowLM startup, etc.).
+    Notice(String),
+}
+
+/// Arguments recorded next to the instance file / used when restarting.
+fn instance_file() -> PathBuf {
+    config::data_dir().join("instance.txt")
+}
+
+fn write_instance_file() -> std::io::Result<()> {
+    let dir = config::data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let exe = std::env::current_exe().unwrap_or_default();
+    let hidden = std::env::args().any(|a| a == "--hidden");
+    let content = format!(
+        "{}\n{}\n{}\n{}\n",
+        std::process::id(),
+        exe.display(),
+        env!("CARGO_PKG_VERSION"),
+        if hidden { "--hidden" } else { "" }
+    );
+    std::fs::write(instance_file(), content)
+}
+
+struct InstanceInfo {
+    pid: u32,
+    exe: String,
+    version: String,
+    args: String,
+}
+
+fn read_instance_file() -> Option<InstanceInfo> {
+    let text = std::fs::read_to_string(instance_file()).ok()?;
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse().ok()?;
+    let exe = lines.next()?.trim().to_string();
+    let version = lines.next()?.trim().to_string();
+    let args = lines.next().unwrap_or("").trim().to_string();
+    if exe.is_empty() {
+        return None;
+    }
+    Some(InstanceInfo { pid, exe, version, args })
+}
+
+/// Remove leftovers from an earlier self-update.
+fn clean_update_leftovers() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["saccade.old.exe", "saccade.update.exe"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+    }
+}
+
+fn spawn_instance(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("could not start {}: {e}", exe.display()))
+}
+
+/// Another Saccade holds the single-instance mutex. Either this build is newer
+/// (replace the running copy, then start it) or it is the same/older build
+/// (just bring the running window to the front). Never returns.
+fn second_instance_handoff() -> ! {
+    let my_version = env!("CARGO_PKG_VERSION");
+    if let Some(info) = read_instance_file() {
+        let target = std::path::Path::new(&info.exe);
+        if update::is_newer(my_version, &info.version) && target.is_file() {
+            // Newer downloaded build: ask the running instance to exit, then
+            // overwrite its executable and start it.
+            win::signal_running_instance(true);
+            if !win::wait_process_exit(info.pid, 15000) {
+                win::kill_process(info.pid);
+                let _ = win::wait_process_exit(info.pid, 5000);
+            }
+            let me = std::env::current_exe().unwrap_or_else(|_| target.to_path_buf());
+            if let Err(e) = update::install_update(&me, target) {
+                let detail = format!("Saccade update hand-off failed: {e}");
+                eprintln!("{detail}");
+                let _ = std::fs::write(config::log_dir().join("update-error.txt"), &detail);
+                std::process::exit(1);
+            }
+            let mut args: Vec<String> = Vec::new();
+            if info.args.contains("--hidden") {
+                args.push("--hidden".into());
+            }
+            args.push("--wait-instance".into());
+            let _ = spawn_instance(target, &args);
+        } else {
+            // Same or older build: raise the running window and step aside.
+            win::signal_running_instance(false);
+        }
+    } else {
+        win::signal_running_instance(false);
+    }
+    std::process::exit(0);
 }
 
 pub fn run(hidden: bool) -> eframe::Result {
@@ -55,6 +164,27 @@ pub fn run(hidden: bool) -> eframe::Result {
         config.logging.enabled,
         config.logging.max_bytes,
     );
+
+    // Single instance. A second launch either takes over from an older build
+    // (replace its .exe and restart it) or raises the running window. The
+    // updater's relaunch passes --wait-instance so it can wait for the old
+    // process to release the mutex.
+    let wait_instance = std::env::args().any(|a| a == "--wait-instance");
+    let mut owns_instance = win::acquire_single_instance();
+    if !owns_instance && wait_instance {
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(100));
+            if win::acquire_single_instance() {
+                owns_instance = true;
+                break;
+            }
+        }
+    }
+    if !owns_instance {
+        second_instance_handoff();
+    }
+    clean_update_leftovers();
+    let _ = write_instance_file();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -125,6 +255,8 @@ struct SaccadeApp {
     send_started: Option<Instant>,
     /// Whether the first streamed token latency has been logged for this turn.
     first_token_logged: bool,
+    /// Re-assert foreground on the frame after the window is shown.
+    raise_pending: bool,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -192,6 +324,15 @@ impl SaccadeApp {
             start_visible = true;
         }
 
+        // Bring the window to the front when a second launch asks the running
+        // instance to show itself.
+        let tx_sig = tx.clone();
+        let ctx_sig = ctx.clone();
+        win::spawn_instance_listener(move || {
+            let _ = tx_sig.send(UiEvent::Platform(PlatformEvent::TrayShow));
+            ctx_sig.request_repaint();
+        });
+
         let mut app = Self {
             config: cfg,
             config_path,
@@ -228,11 +369,154 @@ impl SaccadeApp {
             models_error: None,
             send_started: None,
             first_token_logged: false,
+            raise_pending: false,
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
+        app.start_flm_backend(ctx);
         app.refresh_models(ctx);
+        app.start_update_check(ctx, false);
         app
+    }
+
+    /// Make sure FastFlowLM is running with the configured model loaded: if the
+    /// backend port is silent and no FLM process exists, launch `flm serve
+    /// <model>` hidden in the background and wait (up to 2 minutes) for it. Runs
+    /// on its own thread so startup and hotkeys are never blocked.
+    fn start_flm_backend(&self, ctx: &egui::Context) {
+        if !self.config.backend.auto_start {
+            return;
+        }
+        let backend = self.config.backend.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if flm::backend_listening(&backend.base_url, 300) {
+                let _ = tx.send(UiEvent::BackendReady);
+                ctx.request_repaint();
+                return;
+            }
+            let log_path = config::log_dir().join("flm.log");
+            let mut child = None;
+            if !win::flm_process_running() {
+                let (exe, args) = flm::build_command(&backend);
+                logging::info(&format!("FastFlowLM autostart: {exe} {}", args.join(" ")));
+                match flm::spawn_flm(&exe, &args, &log_path) {
+                    Ok(c) => {
+                        child = Some(c);
+                        let _ = tx.send(UiEvent::Notice("Starting FastFlowLM — loading the model…".into()));
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::Notice(format!("FastFlowLM could not be started: {e}")));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            for _ in 0..240 {
+                std::thread::sleep(Duration::from_millis(500));
+                if flm::backend_listening(&backend.base_url, 300) {
+                    let _ = tx.send(UiEvent::BackendReady);
+                    ctx.request_repaint();
+                    return;
+                }
+                if let Some(c) = child.as_mut() {
+                    if let Ok(Some(status)) = c.try_wait() {
+                        let _ = tx.send(UiEvent::Notice(format!(
+                            "FastFlowLM exited while starting ({status}); see {}",
+                            log_path.display()
+                        )));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(UiEvent::Notice(format!(
+                "FastFlowLM is still loading after 2 minutes; see {}",
+                log_path.display()
+            )));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Check GitHub Releases for a newer build. `manual` surfaces "up to date"
+    /// and errors in the status line; the startup check stays quiet unless an
+    /// update is actually available.
+    fn start_update_check(&self, ctx: &egui::Context, manual: bool) {
+        if !manual && !self.config.ui.auto_update {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let result = async {
+                let rel = update::fetch_latest().await?;
+                if !update::is_newer(&rel.version, update::CURRENT_VERSION) {
+                    return Ok(None);
+                }
+                let dest = update::staged_path(&config::updates_dir(), &rel.version);
+                let written = update::download(&rel.asset_url, &dest).await?;
+                if let Some(size) = rel.asset_size {
+                    if size != written {
+                        return Err(format!(
+                            "update download size mismatch ({written} of {size} bytes)"
+                        ));
+                    }
+                }
+                Ok(Some((rel.version, dest)))
+            }
+            .await;
+            match result {
+                Ok(Some((version, file))) => {
+                    let _ = tx.send(UiEvent::UpdateReady { version, file });
+                }
+                Ok(None) => {
+                    if manual {
+                        let _ = tx.send(UiEvent::UpdateStatus(format!(
+                            "Saccade {} is up to date.",
+                            update::CURRENT_VERSION
+                        )));
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        let _ = tx.send(UiEvent::UpdateStatus(format!("Update check: {e}")));
+                    } else {
+                        logging::info(&format!("update check skipped: {e}"));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// A newer release is downloaded: swap the running executable and restart.
+    fn apply_update(&mut self, version: String, file: PathBuf) {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = Some(format!("Update downloaded but current exe unknown: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = update::install_update(&file, &exe) {
+            self.status = Some(format!("Update failed: {e}"));
+            return;
+        }
+        self.save_conversation();
+        let mut args = Vec::new();
+        if !self.visible {
+            args.push("--hidden".to_string());
+        }
+        args.push("--wait-instance".to_string());
+        match spawn_instance(&exe, &args) {
+            Ok(()) => {
+                logging::info(&format!("updated to {version}; restarting"));
+                std::process::exit(0);
+            }
+            Err(e) => self.status = Some(format!("Updated to {version}, but restart failed: {e}")),
+        }
     }
 
     /// HTTP client for the configured backend, reused across turns so a send
@@ -299,6 +583,16 @@ impl SaccadeApp {
                 UiEvent::ToolDone { id, result } => {
                     self.awaiting_async_tool = None;
                     self.finish_tool(id, result, ctx);
+                }
+                UiEvent::BackendReady => {
+                    self.models_loading = false;
+                    self.refresh_models(ctx);
+                }
+                UiEvent::UpdateReady { version, file } => {
+                    self.apply_update(version, file);
+                }
+                UiEvent::UpdateStatus(text) | UiEvent::Notice(text) => {
+                    self.status = Some(text);
                 }
             }
         }
@@ -490,6 +784,13 @@ impl SaccadeApp {
         self.focus_input = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // Windows can refuse SetForegroundWindow from a process that did not
+        // receive the last input; the hotkey callback gives us the right, and
+        // this Win32 raise (with AttachThreadInput fallback) forces the window
+        // to the front. It is retried on the next frame, after eframe applies
+        // the Visible(true) command.
+        win::force_foreground_own_window();
+        self.raise_pending = true;
         ctx.request_repaint();
     }
 
@@ -937,6 +1238,7 @@ impl SaccadeApp {
         let mut open = self.show_settings;
         let mut save_clicked = false;
         let mut cancel_clicked = false;
+        let mut check_updates_now = false;
         let draft = self.settings_draft.as_mut();
         egui::Window::new("Settings")
             .open(&mut open)
@@ -969,6 +1271,15 @@ impl SaccadeApp {
                             ui.text_edit_singleline(&mut d.backend.reasoning_param);
                             ui.text_edit_singleline(&mut d.backend.reasoning_on_value);
                         });
+                        ui.separator();
+                        ui.checkbox(
+                            &mut d.backend.auto_start,
+                            "Start FastFlowLM at Saccade startup (loads the model so it's ready)",
+                        );
+                        ui.label("FastFlowLM command (empty = `flm` from PATH)");
+                        ui.text_edit_singleline(&mut d.backend.executable);
+                        ui.label("Arguments ({model} = configured model; --port <port> is added when the base URL uses a non-default port)");
+                        ui.text_edit_singleline(&mut d.backend.arguments);
                     });
 
                     ui.collapsing("Tools", |ui| {
@@ -1037,6 +1348,18 @@ impl SaccadeApp {
                         );
                     });
 
+                    ui.collapsing("Updates", |ui| {
+                        ui.checkbox(
+                            &mut d.ui.auto_update,
+                            "Check GitHub Releases at startup and install a newer build automatically",
+                        );
+                        ui.label(format!("This build: {}", update::CURRENT_VERSION));
+                        ui.label("The check contacts api.github.com; nothing is sent except the User-Agent. A newer release is downloaded, swapped in, and Saccade restarts.");
+                        if ui.button("Check for updates now").clicked() {
+                            check_updates_now = true;
+                        }
+                    });
+
                     ui.collapsing("Screenshots", |ui| {
                         egui::ComboBox::from_label("Format")
                             .selected_text(match d.screenshot.format {
@@ -1098,6 +1421,11 @@ impl SaccadeApp {
                 });
             });
         self.show_settings = open;
+        if check_updates_now && !save_clicked {
+            // Keep the draft; the check does not close Settings.
+            self.status = Some("Checking GitHub for updates…".into());
+            self.start_update_check(ctx, true);
+        }
         if cancel_clicked {
             self.show_settings = false;
             self.settings_draft = None;
@@ -1288,6 +1616,14 @@ impl eframe::App for SaccadeApp {
         // of the previous frame, so capture now with the window out of the shot.
         if let Some(id) = self.pending_screen_capture.take() {
             self.run_screen_capture(id, ctx);
+        }
+
+        // Second attempt at raising, now that the show command has been applied.
+        if self.raise_pending {
+            self.raise_pending = false;
+            if self.visible {
+                win::force_foreground_own_window();
+            }
         }
 
         // Global Escape dismisses the window and returns focus.

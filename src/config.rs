@@ -35,6 +35,11 @@ pub fn log_dir() -> PathBuf {
     data_dir().join("logs")
 }
 
+/// Where downloaded self-update executables are staged.
+pub fn updates_dir() -> PathBuf {
+    data_dir().join("updates")
+}
+
 pub fn secrets_path() -> PathBuf {
     data_dir().join("secrets.dat")
 }
@@ -57,7 +62,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: CONFIG_VERSION,
             shortcuts: ShortcutsConfig::default(),
             backend: BackendConfig::default(),
             ui: UiConfig::default(),
@@ -71,13 +76,35 @@ impl Default for Config {
     }
 }
 
+/// Bumped when defaults that existing config files already spell out change.
+pub const CONFIG_VERSION: u32 = 2;
+
 impl Config {
+    /// Version 1 -> 2: FastFlowLM auto-start became a real feature. v1 files
+    /// wrote the placeholder fields (`auto_start = false`, empty executable /
+    /// arguments), so fill in the working defaults once.
+    fn migrate(&mut self) {
+        if self.version < 2 {
+            self.backend.auto_start = true;
+            if self.backend.executable.trim().is_empty() {
+                self.backend.executable = crate::flm::DEFAULT_EXECUTABLE.into();
+            }
+            if self.backend.arguments.trim().is_empty() {
+                self.backend.arguments = crate::flm::DEFAULT_ARGUMENTS.into();
+            }
+            self.version = CONFIG_VERSION;
+        }
+    }
+
     /// Load a config file. Missing file -> defaults (no warning). Invalid file ->
     /// defaults plus the parse error, so the app still starts and the user can fix it.
     pub fn load(path: &Path) -> (Self, Option<String>) {
         match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(cfg) => (cfg, None),
+                Ok(mut cfg) => {
+                    cfg.migrate();
+                    (cfg, None)
+                }
                 Err(e) => (
                     Config::default(),
                     Some(format!("config.toml could not be parsed ({e}); using defaults")),
@@ -273,9 +300,9 @@ impl Default for BackendConfig {
             reasoning_param: "reasoning_effort".into(),
             reasoning_on_value: "low".into(),
             reasoning: false,
-            auto_start: false,
-            executable: String::new(),
-            arguments: String::new(),
+            auto_start: true,
+            executable: crate::flm::DEFAULT_EXECUTABLE.into(),
+            arguments: crate::flm::DEFAULT_ARGUMENTS.into(),
         }
     }
 }
@@ -311,6 +338,8 @@ pub struct UiConfig {
     /// Per-user Windows Run entry (`HKCU\...\Run\Saccade`): start hidden in
     /// the tray at sign-in so the hotkey is always available.
     pub start_with_windows: bool,
+    /// Check GitHub Releases at startup and self-update when a newer build exists.
+    pub auto_update: bool,
 }
 
 impl Default for UiConfig {
@@ -325,6 +354,7 @@ impl Default for UiConfig {
             position: None,
             size: None,
             start_with_windows: false,
+            auto_update: true,
         }
     }
 }
@@ -539,5 +569,32 @@ mod tests {
         assert!(warn.is_some());
         assert_eq!(cfg, Config::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_config_gets_flm_autostart_defaults() {
+        let mut cfg = Config::default();
+        cfg.version = 1;
+        cfg.backend.auto_start = false;
+        cfg.backend.executable = String::new();
+        cfg.backend.arguments = String::new();
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert!(cfg.backend.auto_start);
+        assert_eq!(cfg.backend.executable, "flm");
+        assert_eq!(cfg.backend.arguments, "serve {model}");
+    }
+
+    #[test]
+    fn current_config_is_left_alone_by_migration() {
+        let mut cfg = Config::default();
+        cfg.backend.auto_start = false;
+        cfg.backend.executable = "my-flm".into();
+        cfg.backend.arguments = "serve {model} --ctx-len 8192".into();
+        cfg.migrate();
+        assert!(!cfg.backend.auto_start);
+        assert_eq!(cfg.backend.executable, "my-flm");
+        assert_eq!(cfg.backend.arguments, "serve {model} --ctx-len 8192");
+        assert!(cfg.ui.auto_update);
     }
 }
