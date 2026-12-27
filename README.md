@@ -9,9 +9,9 @@ Saccade is a single, small Rust executable that lives quietly in memory and wake
 
 ## Status
 
-**Pre-alpha — design and scaffolding.** The specification is in [`docs/DESIGN.md`](docs/DESIGN.md). There is no working build yet.
+**Pre-alpha.** The specification is in [`docs/DESIGN.md`](docs/DESIGN.md).
 
-The first milestone is *Phase 1 — Minimal working assistant*: a resident native window, a global shortcut, immediate input focus, streaming answers from a local NPU model via an OpenAI-compatible API, cancellation, and instant dismissal. Performance baselines come before features.
+The source tree now contains the full application: the Windows UI (`src/app.rs`, egui/eframe 0.38), Win32 platform layer (`src/platform/win.rs`: global hotkeys, tray, window/monitor/region capture, clipboard text, DPAPI), the local OpenAI-compatible streaming client (`src/provider.rs`), conversation store, config, markdown/math rendering, and the local tool set. Unit tests (`cargo test --lib`) pass on the development host; the Windows target type-checks with `cargo check --target x86_64-pc-windows-gnu` and has not yet been run on Windows hardware. Notes and screenshots are captured only on explicit hotkeys, and the backend URL must be loopback.
 
 ## What it does
 
@@ -22,6 +22,8 @@ Saccade answers quick questions about what is on your screen, using a model runn
 - Interpret an active window, a screen region, or a pasted image
 - Answer a quick factual question, or help with a calculation
 - Help with academic work on your own terms — a hint, an explanation, or a full solution
+- Exact symbolic math (SymPy: differentiation, integration, equation solving, matrices) through a local tool
+- Optionally research a topic on the free web (Offline by default), with cited sources
 
 The interaction is deliberately small:
 
@@ -86,8 +88,32 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full specification.
 1. **Phase 1 — Minimal working assistant.** Resident window, global invocation shortcut, immediate focus, local FastFlowLM streaming, cancellation, instant dismissal, baseline measurements.
 2. **Phase 2 — Screen awareness.** Active-window capture, region selection, clipboard images, selected text, native multimodal requests.
 3. **Phase 3 — Everyday usability.** Markdown/code/math rendering, conversation management, local model profiles, configuration, tray icon, startup behavior.
-4. **Phase 4 — Personal assistant tools.** A small, permission-controlled local tool set (calculator, open app/file/folder/URL, filename search, read a selected file, clipboard copy, local note).
+4. **Phase 4 — Personal assistant tools.** A small, permission-controlled local tool set (calculator, SymPy, open app/file/folder/URL, filename search, read a selected file, clipboard copy, local note) plus optional free web research (Wikipedia, Wikidata, arXiv, Crossref, PubMed, webpage reader).
 5. **Phase 5 — Optimization and release.** Profiling, resource and battery measurement, reliability, privacy and endurance testing, packaging.
+
+## Local tools
+
+Opt-in (`tools.enabled`) and model-initiated; side-effecting tools need in-app confirmation.
+
+`calculator`, `sympy` (no confirmation — pure math), `open_app`, `open_path`, `open_url`, `search_files`, `read_text_file`, `copy_to_clipboard`, `create_note`. There is no shell tool. SymPy runs through a local Python interpreter (`tools.python_path`, auto-detected when empty, `tools.sympy_timeout_s` timeout) and accepts only whitelisted operations with validated arguments.
+
+## Optional web research
+
+Off by default (mode **Offline**). Modes: Offline / Automatic / Research (asks the model to cite sources). Everything is free and key-less; no telemetry; retrieved text is treated as untrusted data.
+
+| Tool | Source | Notes |
+|---|---|---|
+| `web_search` | SearXNG JSON API (your instance, `research.searxng_url`) | empty by default; URL must be set in Settings |
+| `search_wikipedia`, `read_wikipedia` | en.wikipedia.org Action API | plain-text extracts |
+| `query_wikidata` | wikidata.org API | search or Q-id record, claims as P-ids |
+| `search_arxiv`, `read_arxiv` | export.arxiv.org Atom API | metadata/abstract only, no PDF download |
+| `search_papers`, `lookup_doi` | api.crossref.org | bibliographic metadata, abstracts where available |
+| `search_pubmed`, `read_pubmed` | NCBI E-utilities | PMID search; abstract text |
+| `read_webpage` | direct HTTP(S) | HTML → text, query-based passage selection |
+
+Safeguards: http(s) only, no userinfo, localhost/internal names and private/loopback/link-local/CGNAT/multicast targets refused, redirects (max 4) re-validated per hop, resolved address pinned, 4 MB response cap, per-request timeout, minimum request spacing (`research.min_interval_ms`, default 1000), HTTP 429/503 surfaced with Retry-After, output framed as external content, stable `[S#]` citations, no invented citations allowed.
+
+Known limitations: English Wikipedia only; no PDF parsing; HTML charset detection is UTF-8/lossy only; Wikidata claims are printed as raw P-ids without labels; Crossref abstracts are often absent; no result caching; SearXNG must have JSON output enabled.
 
 ## Explicitly out of scope
 

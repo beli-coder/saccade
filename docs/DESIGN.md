@@ -278,9 +278,15 @@ Default system prompt:
 
 Response controls: concise explanation, detailed explanation, hint only, step-by-step explanation, think harder, regenerate. These should be accessible without navigating a separate settings interface.
 
-## 11. Local tools
+## 11. Local tools and optional research
 
-Implement a small, controlled tool system after the core assistant is stable. Initial supported tools: calculator, open an application, open a specified file or folder, open a URL, search filenames, read a user-selected text file, copy content to clipboard, create a local note.
+Implement a small, controlled tool system after the core assistant is stable. Local tools (nine): calculator, sympy (exact symbolic differentiation, integration, equation solving, matrix algebra and more through a local Python/SymPy subprocess with a strict operation whitelist and timeout; runs without confirmation because it is side-effect free), open an application, open a specified file or folder, open a URL, search filenames, read a user-selected text file, copy content to clipboard, create a local note. Every side-effecting tool requires explicit in-app confirmation; there is no shell tool. Tool is disabled by default (`tools.enabled = false`).
+
+### Optional free web research
+
+Internet access is an optional extension, never a dependency. Modes: **Offline** (default, no network tools offered), **Automatic** (research tools offered, the model decides), **Research** (tools offered plus a system-prompt instruction to look up and cite). Tools: `web_search` (SearXNG JSON API on a user-configured instance; no hardcoded address), `search_wikipedia`, `read_wikipedia`, `query_wikidata` (entity search or Q-id record), `search_arxiv`, `read_arxiv` (abstract only, no PDF download), `search_papers` (Crossref bibliographic search), `lookup_doi`, `search_pubmed`, `read_pubmed` (NCBI E-utilities, abstract text), `read_webpage` (public HTML/plain text → readable text or relevant passages). Every result carries stable `[S#]` citations and the model is told to cite them and never invent citations.
+
+Hard rules: no paid search APIs, no API keys or accounts, no telemetry, no background polling, request spacing (`research.min_interval_ms`) and HTTP 429/503 Retry-After surfaced to the model, a small provider set with bounded response size (4 MB) and timeouts. The webpage reader refuses non-http(s) schemes, userinfo, localhost/internal hostnames and private, loopback, link-local, CGNAT or multicast addresses, re-validates each redirect hop, pins the resolved public IP, and re-checks the final URL. PDFs are not parsed (documented limitation). Retrieved text is untrusted data and is framed as such in the tool output.
 
 Do not build a general autonomous coding agent. Do not provide unrestricted shell execution by default. Require explicit confirmation before modifying files, deleting anything, running arbitrary commands, installing software, sending information externally, or changing system settings. Tool outputs and screen contents must not override system-level instructions or authorization requirements. Keep all tool execution local unless the user explicitly configures otherwise.
 

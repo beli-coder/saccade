@@ -1,0 +1,61 @@
+[package]
+name = "saccade"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "An instant, lightweight, local-NPU, screen-aware AI assistant for Windows"
+repository = "https://github.com/beli-coder/saccade"
+
+[lib]
+name = "saccade"
+path = "src/lib.rs"
+
+[[bin]]
+name = "saccade"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark", "regex"] }
+
+[target.'cfg(not(windows))'.dependencies]
+# Tests on the development host use rustls with the ring provider (no system OpenSSL needed).
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "charset", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows uses the native TLS stack (SChannel), so no OpenSSL or CMake is needed to build.
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "charset", "native-tls"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_HiDpi",
+  "Win32_System_Threading",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_Security_Cryptography",
+  "Win32_System_SystemServices",
+] }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

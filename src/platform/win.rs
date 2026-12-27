@@ -1,0 +1,943 @@
+//! Win32 glue: global hotkeys, tray icon, screen capture, region selector,
+//! clipboard text grabbing, DPAPI secrets and the autostart entry.
+
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use image::RgbaImage;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Security::Cryptography::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use super::{Capture, HotkeyEvent, HotkeyKind, PlatformEvent};
+use crate::shortcuts::{format_shortcut, Shortcut};
+
+type Callback = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
+
+static CALLBACK: OnceLock<Callback> = OnceLock::new();
+static PLATFORM_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+pub fn dispatch(ev: PlatformEvent) {
+    if let Some(cb) = CALLBACK.get() {
+        cb(ev);
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn from_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn mouse_lparam(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+// ---------------------------------------------------------------------------
+// Foreground window helpers
+// ---------------------------------------------------------------------------
+
+pub fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Executable stem of the process owning `hwnd`, e.g. "notepad".
+pub fn app_name_for_hwnd(hwnd: isize) -> Option<String> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        let stem = file.strip_suffix(".exe").unwrap_or(file);
+        if stem.is_empty() { None } else { Some(stem.to_string()) }
+    }
+}
+
+pub fn title_for_hwnd(hwnd: isize) -> Option<String> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screen capture
+// ---------------------------------------------------------------------------
+
+/// Capture a rectangle of the primary/virtual desktop into an RGBA image.
+pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Result<RgbaImage, String> {
+    if w <= 0 || h <= 0 {
+        return Err("empty capture rectangle".into());
+    }
+    if w as u64 * h as u64 > 60_000_000 {
+        return Err("capture too large".into());
+    }
+    unsafe {
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
+            return Err("could not get the screen device context".into());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+        if mem_dc.is_null() || bitmap.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap as HGDIOBJ);
+            }
+            if !mem_dc.is_null() {
+                DeleteDC(mem_dc);
+            }
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("could not allocate the capture bitmap".into());
+        }
+        let old = SelectObject(mem_dc, bitmap as HGDIOBJ);
+        let copied = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
+
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut ok = copied != 0;
+        if ok {
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // top-down rows
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let lines = GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                h as u32,
+                pixels.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            ok = lines != 0;
+        }
+        SelectObject(mem_dc, old);
+        DeleteObject(bitmap as HGDIOBJ);
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
+
+        if !ok {
+            return Err("screen capture failed".into());
+        }
+        // BGRA -> RGBA, and make every pixel opaque.
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        RgbaImage::from_raw(w as u32, h as u32, pixels)
+            .ok_or_else(|| "capture buffer was the wrong size".to_string())
+    }
+}
+
+fn clamp_to_virtual_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let left = x.max(vx);
+        let top = y.max(vy);
+        let right = (x + w).min(vx + vw);
+        let bottom = (y + h).min(vy + vh);
+        (left, top, (right - left).max(0), (bottom - top).max(0))
+    }
+}
+
+/// Capture the previously focused window's on-screen rectangle.
+pub fn capture_window(hwnd: isize) -> Option<Capture> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+            return None;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut rect) == 0 {
+            return None;
+        }
+        let (x, y, w, hgt) = clamp_to_virtual_screen(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
+        if w < 8 || hgt < 8 {
+            return None;
+        }
+        let image = capture_rect(x, y, w, hgt).ok()?;
+        let app = app_name_for_hwnd(hwnd);
+        let title = title_for_hwnd(hwnd);
+        let label = match (&app, &title) {
+            (Some(a), Some(t)) if !t.is_empty() => format!("{a} — {t} · {w}×{hgt}"),
+            (Some(a), _) => format!("{a} · {w}×{hgt}"),
+            (None, Some(t)) if !t.is_empty() => format!("{t} · {w}×{hgt}"),
+            _ => format!("Active window · {w}×{hgt}"),
+        };
+        Some(Capture { image, label })
+    }
+}
+
+/// Capture the monitor under the mouse cursor.
+pub fn capture_monitor_at_cursor() -> Option<Capture> {
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let r = info.rcMonitor;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let image = capture_rect(r.left, r.top, w, h).ok()?;
+        Some(Capture {
+            image,
+            label: format!("Monitor · {w}×{h}"),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selected text via clipboard (best effort)
+// ---------------------------------------------------------------------------
+
+fn send_ctrl_c() {
+    unsafe {
+        let mut inputs: [INPUT; 4] = std::mem::zeroed();
+        let defs = [
+            (VK_CONTROL as u16, 0u32),
+            (VK_C as u16, 0),
+            (VK_C as u16, KEYEVENTF_KEYUP),
+            (VK_CONTROL as u16, KEYEVENTF_KEYUP),
+        ];
+        for (i, (vk, flags)) in defs.iter().enumerate() {
+            inputs[i].r#type = INPUT_KEYBOARD;
+            inputs[i].Anonymous.ki = KEYBDINPUT {
+                wVk: *vk as VIRTUAL_KEY,
+                wScan: 0,
+                dwFlags: *flags,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+        }
+        SendInput(4, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
+/// Ask the foreground application to copy its selection (Ctrl+C), read the new
+/// clipboard text, then restore the previous clipboard text.
+pub fn capture_selected_text() -> Option<String> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    let before = cb.get_text().ok();
+    send_ctrl_c();
+    let mut found: Option<String> = None;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(15));
+        if let Ok(text) = cb.get_text() {
+            let changed = before.as_deref() != Some(text.as_str());
+            if changed && !text.trim().is_empty() {
+                found = Some(text);
+                break;
+            }
+        }
+    }
+    // Put the user's clipboard back the way it was.
+    if let Some(old) = before {
+        let _ = cb.set_text(old);
+    } else {
+        let _ = cb.clear();
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Region selector overlay
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct OverlayState {
+    origin: Option<(i32, i32)>,
+    current: (i32, i32),
+    /// Screen-space result (x, y, w, h).
+    rect: Option<(i32, i32, i32, i32)>,
+}
+
+static OVERLAY: OnceLock<Mutex<OverlayState>> = OnceLock::new();
+
+fn overlay_state() -> &'static Mutex<OverlayState> {
+    OVERLAY.get_or_init(|| Mutex::new(OverlayState::default()))
+}
+
+unsafe fn paint_overlay(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let black = CreateSolidBrush(0x000A0A0A);
+    FillRect(hdc, &client, black);
+    DeleteObject(black as HGDIOBJ);
+    let st = overlay_state().lock().unwrap();
+    if let Some((ox, oy)) = st.origin {
+        let x1 = ox.min(st.current.0);
+        let y1 = oy.min(st.current.1);
+        let x2 = ox.max(st.current.0);
+        let y2 = oy.max(st.current.1);
+        if x2 > x1 && y2 > y1 {
+            let sel = RECT { left: x1, top: y1, right: x2, bottom: y2 };
+            let fill = CreateSolidBrush(0x005B4632);
+            FillRect(hdc, &sel, fill);
+            DeleteObject(fill as HGDIOBJ);
+            let frame = CreateSolidBrush(0x00FFFFFF);
+            FrameRect(hdc, &sel, frame);
+            DeleteObject(frame as HGDIOBJ);
+        }
+    }
+    drop(st);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_lparam(lparam);
+            let mut pt = POINT { x, y };
+            unsafe { ClientToScreen(hwnd, &mut pt) };
+            let mut st = overlay_state().lock().unwrap();
+            st.origin = Some((pt.x, pt.y));
+            st.current = (pt.x, pt.y);
+            st.rect = None;
+            drop(st);
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, null_mut(), 1);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let mut st = overlay_state().lock().unwrap();
+            if let Some((ox, oy)) = st.origin {
+                let (cx, cy) = mouse_lparam(lparam);
+                let mut pt = POINT { x: cx, y: cy };
+                ClientToScreen(hwnd, &mut pt);
+                // Keep coordinates in screen space; origin was screen space too.
+                let dx = pt.x - ox;
+                let dy = pt.y - oy;
+                let _ = (dx, dy);
+                st.current = (pt.x, pt.y);
+                drop(st);
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let mut st = overlay_state().lock().unwrap();
+            if let Some((ox, oy)) = st.origin {
+                let (cx, cy) = mouse_lparam(lparam);
+                let mut pt = POINT { x: cx, y: cy };
+                ClientToScreen(hwnd, &mut pt);
+                let x1 = ox.min(pt.x);
+                let y1 = oy.min(pt.y);
+                let w = (pt.x - ox).abs();
+                let h = (pt.y - oy).abs();
+                st.current = (pt.x, pt.y);
+                if w >= 4 && h >= 4 {
+                    st.rect = Some((x1, y1, w, h));
+                }
+                drop(st);
+                ReleaseCapture();
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam as u32 == VK_ESCAPE as u32 {
+                let mut st = overlay_state().lock().unwrap();
+                st.rect = None;
+                drop(st);
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_PAINT => {
+            paint_overlay(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Show a full-virtual-screen selection overlay on its own thread and report the
+/// chosen region (or None if cancelled) through the platform callback.
+pub fn spawn_region_selector() {
+    std::thread::spawn(|| {
+        {
+            let mut st = overlay_state().lock().unwrap();
+            st.origin = None;
+            st.rect = None;
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SaccadeRegionOverlay");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(overlay_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: LoadCursorW(null_mut(), IDC_CROSS),
+                hbrBackground: null_mut(),
+                lpszMenuName: null_mut(),
+                lpszClassName: class.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            RegisterClassExW(&wc);
+
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                class.as_ptr(),
+                wide("Saccade — select a region").as_ptr(),
+                WS_POPUP,
+                vx,
+                vy,
+                vw,
+                vh,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null_mut(),
+            );
+            if hwnd.is_null() {
+                dispatch(PlatformEvent::RegionResult(None));
+                return;
+            }
+            SetLayeredWindowAttributes(hwnd, 0, 120, LWA_ALPHA);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            UpdateWindow(hwnd);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let rect = overlay_state().lock().unwrap().rect;
+            match rect {
+                Some((x, y, w, h)) => {
+                    std::thread::sleep(Duration::from_millis(40));
+                    match capture_rect(x, y, w, h) {
+                        Ok(image) => dispatch(PlatformEvent::RegionResult(Some(Capture {
+                            image,
+                            label: format!("Region · {w}×{h}"),
+                        }))),
+                        Err(e) => {
+                            dispatch(PlatformEvent::Notice(format!("Region capture failed: {e}")));
+                            dispatch(PlatformEvent::RegionResult(None));
+                        }
+                    }
+                }
+                None => dispatch(PlatformEvent::RegionResult(None)),
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey + tray thread
+// ---------------------------------------------------------------------------
+
+const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
+
+fn hotkey_id(kind: HotkeyKind) -> i32 {
+    match kind {
+        HotkeyKind::Open => 1,
+        HotkeyKind::Screenshot => 2,
+        HotkeyKind::Region => 3,
+        HotkeyKind::SelectText => 4,
+    }
+}
+
+fn kind_from_id(id: i32) -> Option<HotkeyKind> {
+    match id {
+        1 => Some(HotkeyKind::Open),
+        2 => Some(HotkeyKind::Screenshot),
+        3 => Some(HotkeyKind::Region),
+        4 => Some(HotkeyKind::SelectText),
+        _ => None,
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let show = wide("Show Saccade");
+    let settings = wide("Settings…");
+    let quit = wide("Quit Saccade");
+    AppendMenuW(menu, MF_STRING, 1, show.as_ptr());
+    AppendMenuW(menu, MF_STRING, 2, settings.as_ptr());
+    AppendMenuW(menu, MF_STRING, 3, quit.as_ptr());
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null_mut(),
+    );
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    match (cmd as u32) & 0xFFFF {
+        1 => dispatch(PlatformEvent::TrayShow),
+        2 => dispatch(PlatformEvent::TraySettings),
+        3 => {
+            dispatch(PlatformEvent::TrayQuit);
+            PostQuitMessage(0);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn hotkey_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            let Some(kind) = kind_from_id(wparam as i32) else {
+                return 0;
+            };
+            let at = Instant::now();
+            let prev = GetForegroundWindow();
+            let prev_app = if prev.is_null() {
+                None
+            } else {
+                app_name_for_hwnd(prev as isize)
+            };
+            dispatch(PlatformEvent::Hotkey(HotkeyEvent {
+                kind,
+                at,
+                prev_hwnd: prev as isize,
+                prev_app,
+            }));
+            match kind {
+                HotkeyKind::Region => spawn_region_selector(),
+                HotkeyKind::SelectText => {
+                    std::thread::spawn(|| {
+                        let text = capture_selected_text();
+                        dispatch(PlatformEvent::SelectedText(text));
+                    });
+                }
+                _ => {}
+            }
+            0
+        }
+        TRAY_CALLBACK_MSG => {
+            match (lparam as u32) & 0xFFFF {
+                WM_LBUTTONUP => dispatch(PlatformEvent::TrayShow),
+                WM_RBUTTONUP => show_tray_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Start the hidden message window that owns the global hotkeys and the tray icon.
+/// `callback` receives every platform event. Conflicts are reported via `Notice`.
+pub fn spawn_platform_thread(
+    shortcuts: Vec<(HotkeyKind, Shortcut)>,
+    tray_enabled: bool,
+    callback: impl Fn(PlatformEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let cb: Callback = Arc::new(callback);
+    if CALLBACK.set(cb).is_err() {
+        return Err("platform thread already started".into());
+    }
+    let tid_holder = std::thread::spawn(move || unsafe {
+        let tid = GetCurrentThreadId();
+        PLATFORM_THREAD_ID.store(tid, Ordering::SeqCst);
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SaccadeHotkeyWindow");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(hotkey_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null_mut(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("Saccade Hidden Window").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            dispatch(PlatformEvent::Notice(
+                "Could not create the hotkey window; global shortcuts are unavailable.".into(),
+            ));
+            return;
+        }
+
+        for (kind, sc) in &shortcuts {
+            let ok = RegisterHotKey(
+                hwnd,
+                hotkey_id(*kind),
+                sc.modifiers() | MOD_NOREPEAT,
+                sc.vk,
+            );
+            if ok == 0 {
+                dispatch(PlatformEvent::Notice(format!(
+                    "Global shortcut {} is already in use by another application. Change it in Settings.",
+                    format_shortcut(sc)
+                )));
+            }
+        }
+
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        let mut tray_added = false;
+        if tray_enabled {
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = TRAY_CALLBACK_MSG;
+            nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            let tip: Vec<u16> = "Saccade — Alt+Q to open".encode_utf16().collect();
+            for (i, ch) in tip.iter().take(127).enumerate() {
+                nid.szTip[i] = *ch;
+            }
+            tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if tray_added {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    });
+    // Give the thread a moment to register before returning, but never block long.
+    let _ = tid_holder;
+    for _ in 0..50 {
+        if PLATFORM_THREAD_ID.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Ask the platform thread to exit (used on app quit).
+pub fn request_platform_exit() {
+    let tid = PLATFORM_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell, autostart, DPAPI
+// ---------------------------------------------------------------------------
+
+pub fn shell_open(target: &str) -> Result<(), String> {
+    unsafe {
+        let op = wide("open");
+        let file = wide(target);
+        let result = ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null_mut(), null_mut(), SW_SHOWNORMAL);
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("Windows could not open `{target}` (code {})", result as isize))
+        }
+    }
+}
+
+/// Create or remove the per-user Run registry entry.
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let mut key: HKEY = null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            null_mut(),
+            0,
+            KEY_SET_VALUE,
+            null_mut(),
+            &mut key,
+            null_mut(),
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(format!("could not open the Run registry key (error {rc})"));
+        }
+        let value_name = wide("Saccade");
+        let result = if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+            let quoted = format!("\"{}\"", exe.display());
+            let value = wide(&quoted);
+            RegSetValueExW(
+                key,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr() as *const u8,
+                (value.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteValueW(key, value_name.as_ptr())
+        };
+        RegCloseKey(key);
+        // Deleting a value that is not there is fine.
+        if result == ERROR_SUCCESS || (!enabled && result == 2) {
+            Ok(())
+        } else {
+            Err(format!("registry update failed (error {result})"))
+        }
+    }
+}
+
+pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plaintext.len() as u32,
+            pbData: plaintext.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+        let ok = CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        );
+        if ok == 0 {
+            return Err("DPAPI encryption failed".into());
+        }
+        let bytes = if output.cbData > 0 && !output.pbData.is_null() {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        } else {
+            Vec::new()
+        };
+        LocalFree(output.pbData as HLOCAL);
+        Ok(bytes)
+    }
+}
+
+pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: cipher.len() as u32,
+            pbData: cipher.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+        let ok = CryptUnprotectData(
+            &input,
+            null_mut(),
+            null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        );
+        if ok == 0 {
+            return Err("DPAPI decryption failed".into());
+        }
+        let bytes = if output.cbData > 0 && !output.pbData.is_null() {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        } else {
+            Vec::new()
+        };
+        LocalFree(output.pbData as HLOCAL);
+        Ok(bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window placement, focus restore, file picker
+// ---------------------------------------------------------------------------
+
+fn work_area_of(monitor: HMONITOR) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            let (sx, sy) = (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            );
+            let (sw, sh) = (
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            );
+            return (sx, sy, sw, sh);
+        }
+        let r = info.rcWork;
+        (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
+}
+
+/// Work area (screen minus taskbar), in physical pixels, of the monitor under the cursor.
+pub fn work_area_at_cursor() -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        work_area_of(monitor)
+    }
+}
+
+/// Work area of the monitor containing `hwnd` (nearest monitor as fallback).
+pub fn work_area_for_hwnd(hwnd: isize) -> (i32, i32, i32, i32) {
+    unsafe {
+        let monitor = if hwnd != 0 {
+            MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
+        work_area_of(monitor)
+    }
+}
+
+/// Give focus back to the window the user was on before Saccade appeared.
+pub fn restore_foreground(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        SetForegroundWindow(hwnd as HWND);
+    }
+}
+
+/// Native "Attach image" file picker (PNG/JPEG). Returns None when cancelled.
+pub fn pick_image_file() -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut file_buf = vec![0u16; 1024];
+        let filter: Vec<u16> = "Images (PNG, JPEG)\0*.png;*.jpg;*.jpeg\0All files\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "Attach image"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = null_mut();
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        ofn.Flags = 0x0000_1000 | 0x0000_0800 | 0x0000_0008;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+        let len = file_buf.iter().position(|c| *c == 0).unwrap_or(file_buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+    }
+}
