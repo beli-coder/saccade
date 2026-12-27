@@ -54,6 +54,9 @@ enum UiEvent {
     UpdateStatus(String),
     /// Background status notice (FastFlowLM startup, etc.).
     Notice(String),
+    /// FastFlowLM could not start: the message includes the actual FLM error
+    /// output (shown in red in the header, not just the faint status line).
+    BackendError(String),
 }
 
 /// Arguments recorded next to the instance file / used when restarting.
@@ -398,17 +401,41 @@ impl SaccadeApp {
             }
             let log_path = config::log_dir().join("flm.log");
             let mut child = None;
+            let mut launch_offset = 0u64;
             if !win::flm_process_running() {
-                let (exe, args) = flm::build_command(&backend);
-                logging::info(&format!("FastFlowLM autostart: {exe} {}", args.join(" ")));
-                match flm::spawn_flm(&exe, &args, &log_path) {
+                let launch = match flm::build_launch(&backend) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        // Config-level problem: nothing was launched, report the
+                        // exact reason (it names the offending token/option).
+                        let _ = tx.send(UiEvent::BackendError(format!(
+                            "FastFlowLM was not started: {e}"
+                        )));
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
+                for note in &launch.notes {
+                    logging::info(&format!("FastFlowLM launch normalization: {note}"));
+                }
+                logging::info(&format!("FastFlowLM autostart: {}", launch.command_line()));
+                launch_offset = flm::log_offset(&log_path);
+                match flm::spawn_flm(&launch, &log_path) {
                     Ok(c) => {
                         child = Some(c);
-                        let _ = tx.send(UiEvent::Notice("Starting FastFlowLM — loading the model…".into()));
+                        let _ = tx.send(UiEvent::Notice(format!(
+                            "Starting FastFlowLM: {}",
+                            launch.command_line()
+                        )));
                         ctx.request_repaint();
                     }
                     Err(e) => {
-                        let _ = tx.send(UiEvent::Notice(format!("FastFlowLM could not be started: {e}")));
+                        let detail = flm::read_launch_error(&log_path, launch_offset);
+                        let msg = match detail {
+                            Some(d) => format!("FastFlowLM could not be started: {e} — {d}"),
+                            None => format!("FastFlowLM could not be started: {e}"),
+                        };
+                        let _ = tx.send(UiEvent::BackendError(msg));
                         ctx.request_repaint();
                         return;
                     }
@@ -423,8 +450,14 @@ impl SaccadeApp {
                 }
                 if let Some(c) = child.as_mut() {
                     if let Ok(Some(status)) = c.try_wait() {
-                        let _ = tx.send(UiEvent::Notice(format!(
-                            "FastFlowLM exited while starting ({status}); see {}",
+                        let code = status
+                            .code()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "?".into());
+                        let detail = flm::read_launch_error(&log_path, launch_offset)
+                            .unwrap_or_else(|| "no output was written to the log".into());
+                        let _ = tx.send(UiEvent::BackendError(format!(
+                            "FastFlowLM exited with code {code} while starting: {detail} (log: {})",
                             log_path.display()
                         )));
                         ctx.request_repaint();
@@ -593,6 +626,10 @@ impl SaccadeApp {
                 }
                 UiEvent::UpdateStatus(text) | UiEvent::Notice(text) => {
                     self.status = Some(text);
+                }
+                UiEvent::BackendError(text) => {
+                    self.status = None;
+                    self.error = Some(text);
                 }
             }
         }
@@ -1172,7 +1209,12 @@ impl SaccadeApp {
         let Some(draft) = self.settings_draft.take() else {
             return;
         };
-        let errs = draft.validate();
+        let mut errs = draft.validate();
+        if draft.backend.auto_start {
+            if let Err(e) = flm::build_launch(&draft.backend) {
+                errs.push(format!("FastFlowLM command: {e}"));
+            }
+        }
         if !errs.is_empty() {
             self.error = Some(errs.join("; "));
             self.settings_draft = Some(draft);
@@ -1276,10 +1318,18 @@ impl SaccadeApp {
                             &mut d.backend.auto_start,
                             "Start FastFlowLM at Saccade startup (loads the model so it's ready)",
                         );
-                        ui.label("FastFlowLM command (empty = `flm` from PATH)");
+                        ui.label("FastFlowLM executable (empty = `flm` from PATH; a pasted full command is split automatically)");
                         ui.text_edit_singleline(&mut d.backend.executable);
-                        ui.label("Arguments ({model} = configured model; --port <port> is added when the base URL uses a non-default port)");
+                        ui.label("Arguments (options only, e.g. `-c 32768 --pmode performance`; `{model}` = configured model. `serve <model>` is always added once, and `--port <port>` from the base URL is enforced)");
                         ui.text_edit_singleline(&mut d.backend.arguments);
+                        match flm::build_launch(&d.backend) {
+                            Ok(l) => {
+                                ui.label(RichText::new(format!("Launch: {}", l.command_line())).small().weak());
+                            }
+                            Err(e) => {
+                                ui.label(RichText::new(format!("Launch problem: {e}")).small().color(Color32::from_rgb(240, 120, 100)));
+                            }
+                        }
                     });
 
                     ui.collapsing("Tools", |ui| {
