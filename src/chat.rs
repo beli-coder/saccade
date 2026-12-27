@@ -316,6 +316,27 @@ pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Val
                     "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
                     "content": m.content
                 }));
+                // Chat Completions has no standard way to put an image inside a
+                // `tool` message, so tool-produced images (screen captures) follow
+                // as a user message carrying the image parts.
+                if !m.images.is_empty() {
+                    let mut parts = Vec::new();
+                    for img in &m.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {"url": img.data_url()}
+                        }));
+                    }
+                    let caption = m
+                        .images
+                        .iter()
+                        .filter_map(|i| i.label.clone())
+                        .next()
+                        .map(|l| format!("Image from tool result: {l}"))
+                        .unwrap_or_else(|| "Image from tool result".into());
+                    parts.push(json!({"type": "text", "text": caption}));
+                    out.push(json!({"role": "user", "content": parts}));
+                }
             }
         }
     }
@@ -411,5 +432,34 @@ mod tests {
         assert_eq!(t, "hello world");
         let long = title_from_text(&"a".repeat(80));
         assert!(long.chars().count() <= 49);
+    }
+
+    #[test]
+    fn tool_message_with_image_emits_image_user_message() {
+        let img = ImageAttachment {
+            mime: "image/png".into(),
+            data_b64: "AAAA".into(),
+            width: 10,
+            height: 5,
+            label: Some("Monitor · 10×5".into()),
+        };
+        let msgs = vec![ChatMessage::tool("call_1", "Screenshot captured").with_images(vec![img])];
+        let api = messages_to_api("", &msgs);
+        assert_eq!(api.len(), 2);
+        assert_eq!(api[0]["role"], "tool");
+        assert_eq!(api[0]["content"], "Screenshot captured");
+        assert_eq!(api[1]["role"], "user");
+        let parts = api[1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(parts[1]["type"], "text");
+    }
+
+    #[test]
+    fn tool_message_without_image_stays_text_only() {
+        let msgs = vec![ChatMessage::tool("call_1", "42")];
+        let api = messages_to_api("", &msgs);
+        assert_eq!(api.len(), 1);
+        assert_eq!(api[0]["role"], "tool");
     }
 }

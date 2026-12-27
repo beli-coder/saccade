@@ -17,6 +17,7 @@ pub mod research;
 pub mod shortcuts;
 pub mod sse;
 pub mod store;
+pub mod stream;
 pub mod tools;
 
 #[cfg(windows)]

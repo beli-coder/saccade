@@ -74,6 +74,12 @@ The interaction is deliberately small:
 1. Press a shortcut from any normal application.
 2. A compact window appears and the prompt field is already focused.
 3. Ask. The answer streams in, rendered with code, tables, and math.
+
+### Streaming notes
+
+The client does not assume how a backend frames streamed text. Each generation has one `StreamState` (`src/provider.rs`) with a separate `TextStream` (`src/stream.rs`) for answer text and reasoning text, plus its own tool-call slots. The first text frame is applied as a delta; if the next frame repeats the whole buffer and extends it, the client switches that channel to **cumulative-snapshot** mode, where each frame replaces the buffer instead of being appended (a snapshot that only extends the previous one is reduced to its new suffix; one that rewrites earlier text replaces the whole buffer). This handles both standard incremental token streams and backends that send the accumulated response on every chunk.
+
+Events are explicit (`ContentDelta`, `ContentSnapshot`, `ReasoningDelta`, `ReasoningSnapshot`, `Finished`, `Error`) and tagged with a generation number; the UI appends deltas once, replaces on snapshots, and drops events from a cancelled or superseded generation. Partial text survives cancellation and interrupted streams with an error shown.
 4. Press Escape. Focus returns to what you were doing.
 
 ## Design principles
@@ -139,7 +145,7 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full specification.
 
 Opt-in (`tools.enabled`) and model-initiated; side-effecting tools need in-app confirmation.
 
-`calculator`, `sympy` (no confirmation — pure math), `open_app`, `open_path`, `open_url`, `search_files`, `read_text_file`, `copy_to_clipboard`, `create_note`. There is no shell tool. SymPy runs through a local Python interpreter (`tools.python_path`, auto-detected when empty, `tools.sympy_timeout_s` timeout) and accepts only whitelisted operations with validated arguments.
+`calculator`, `sympy` (no confirmation — pure math), `open_app`, `open_path`, `open_url`, `search_files`, `read_text_file`, `copy_to_clipboard`, `create_note`, `capture_screen`. `capture_screen` lets the model look at the screen when it decides the request needs it ("what does this error mean", "what's on my screen"); it always asks Allow/Deny, hides the Saccade window for the shot so the capture shows what was behind it, captures the monitor under the cursor, and returns the image to the model as a tool result (sent on as an image part in the following user message, since chat completions has no image slot in `tool` messages). There is no shell tool. SymPy runs through a local Python interpreter (`tools.python_path`, auto-detected when empty, `tools.sympy_timeout_s` timeout) and accepts only whitelisted operations with validated arguments.
 
 ## Optional web research
 
@@ -165,7 +171,7 @@ Known limitations: English Wikipedia only; no PDF parsing; HTML charset detectio
 
 Measured on the Linux development host (2026-12-27):
 
-- `cargo test --lib` (with `SACCADE_TEST_PYTHON` pointing at a SymPy venv): **96 passed, 0 failed**.
+- `cargo test --lib` (with `SACCADE_TEST_PYTHON` pointing at a SymPy venv): **128 passed, 0 failed**. Includes the streaming regression suite: incremental tokens, cumulative snapshots, 3,000-token burst, consecutive requests, abort mid-stream, fragmented SSE with multi-byte UTF-8 cuts, reasoning/answer/tool-call separation, unterminated streams, backend error objects; plus tool-result image conversion and the `capture_screen` tool spec/confirmation checks (128 tests).
 - `cargo check --target x86_64-pc-windows-gnu` type-checks the whole crate including `src/app.rs` and the binary; `cargo build --release --target x86_64-pc-windows-gnu` linked `saccade.exe` at **6.9 MB** (target 15 MB). The executable has **not been run on Windows hardware yet** (no Windows machine was reachable for this build).
 - `SACCADE_SEARXNG_URL=https://scabbers.tail412327.ts.net:8888 cargo run --example research_probe -- --suite`: **11/11 providers answered** — SearXNG web search 1.25 s, Wikipedia search 1.3 s, Wikipedia read 0.2 s, Wikidata 1.2 s, arXiv search 3.0 s, arXiv read 2.7 s, Crossref search 3.5 s, DOI lookup 0.1 s, PubMed search 2.2 s, PubMed read 1.0 s, webpage read 1.1 s. (Times include the minimum request spacing.)
 - SSRF guard live checks: `http://localtest.me/` (DNS to 127.0.0.1), `http://localhost:8080/`, `http://169.254.169.254/…`, `http://127.0.0.1:52625/v1`, and `read_webpage` on the SearXNG host `https://scabbers.tail412327.ts.net:8888/healthz` or its tailnet IP were all refused.

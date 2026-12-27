@@ -22,6 +22,7 @@ use crate::platform::win;
 use crate::provider::{ChatParams, Provider, ProviderEvent, build_api_messages, build_payload};
 use crate::secrets;
 use crate::store::ConversationStore;
+use crate::stream::{TextUpdate, apply as apply_text_update};
 use crate::tools::{self, ToolContext};
 
 /// Key under which the optional local-endpoint bearer token is stored.
@@ -35,7 +36,10 @@ const SOLVE_PROMPT: &str = "Solve this problem. Show the steps clearly, then sta
 
 enum UiEvent {
     Platform(PlatformEvent),
-    Provider(ProviderEvent),
+    /// `generation` ties every provider event to the request that produced it;
+    /// events from an older generation are dropped instead of touching the
+    /// current response buffer.
+    Provider { generation: u64, ev: ProviderEvent },
     Models(Result<Vec<String>, String>),
     ToolDone {
         id: String,
@@ -92,6 +96,9 @@ struct SaccadeApp {
     busy: bool,
     stream_msg: Option<usize>,
     stream_abort: Option<tokio::task::AbortHandle>,
+    /// Generation counter for streamed generations. Bumped when a request
+    /// starts or is cancelled; late events from earlier generations are ignored.
+    stream_generation: u64,
     status: Option<String>,
     error: Option<String>,
     show_settings: bool,
@@ -102,6 +109,9 @@ struct SaccadeApp {
     queued_tools: VecDeque<ToolCall>,
     pending_confirm: Option<ToolCall>,
     awaiting_async_tool: Option<ToolCall>,
+    /// Tool call id of an approved `capture_screen` whose capture runs at the
+    /// start of the next frame, after the window has been hidden.
+    pending_screen_capture: Option<String>,
     tool_round: usize,
     prev_window: Option<isize>,
     quitting: bool,
@@ -197,6 +207,7 @@ impl SaccadeApp {
             busy: false,
             stream_msg: None,
             stream_abort: None,
+            stream_generation: 0,
             status,
             error: None,
             show_settings: false,
@@ -207,6 +218,7 @@ impl SaccadeApp {
             queued_tools: VecDeque::new(),
             pending_confirm: None,
             awaiting_async_tool: None,
+            pending_screen_capture: None,
             tool_round: 0,
             prev_window: None,
             quitting: false,
@@ -265,7 +277,13 @@ impl SaccadeApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 UiEvent::Platform(pe) => self.handle_platform(pe, ctx),
-                UiEvent::Provider(pe) => self.handle_provider(pe, ctx),
+                UiEvent::Provider { generation, ev } => {
+                    // Late events from an earlier (cancelled or superseded)
+                    // request must never modify the current response.
+                    if generation == self.stream_generation {
+                        self.handle_provider(ev, ctx);
+                    }
+                }
                 UiEvent::Models(result) => {
                     self.models_loading = false;
                     match result {
@@ -363,31 +381,49 @@ impl SaccadeApp {
         }
     }
 
+    /// Apply one text update to the streaming assistant message.
+    ///
+    /// There is exactly one authoritative message per generation (`stream_msg`),
+    /// and its `content`/`reasoning` strings are the buffers: deltas are appended
+    /// once, cumulative snapshots replace the buffer (see `crate::stream`).
+    fn apply_stream_text(&mut self, content: Option<TextUpdate>, reasoning: Option<TextUpdate>) {
+        if !self.first_token_logged && (content.is_some() || reasoning.is_some()) {
+            self.first_token_logged = true;
+            if let Some(t0) = self.send_started {
+                logging::info(&format!(
+                    "enter→first token: {} ms",
+                    t0.elapsed().as_millis()
+                ));
+            }
+        }
+        if self.stream_msg.is_none() {
+            let idx = self.conv.push(ChatMessage::assistant(""));
+            self.stream_msg = Some(idx);
+        }
+        let Some(idx) = self.stream_msg else { return };
+        let Some(m) = self.conv.messages.get_mut(idx) else { return };
+        if let Some(update) = content {
+            apply_text_update(&mut m.content, update);
+        }
+        if let Some(update) = reasoning {
+            let r = m.reasoning.get_or_insert_with(String::new);
+            apply_text_update(r, update);
+        }
+    }
+
     fn handle_provider(&mut self, ev: ProviderEvent, ctx: &egui::Context) {
         match ev {
-            ProviderEvent::Delta { content, reasoning } => {
-                if !self.first_token_logged {
-                    self.first_token_logged = true;
-                    if let Some(t0) = self.send_started {
-                        logging::info(&format!(
-                            "enter→first token: {} ms",
-                            t0.elapsed().as_millis()
-                        ));
-                    }
-                }
-                if self.stream_msg.is_none() {
-                    let idx = self.conv.push(ChatMessage::assistant(""));
-                    self.stream_msg = Some(idx);
-                }
-                if let Some(idx) = self.stream_msg {
-                    if let Some(m) = self.conv.messages.get_mut(idx) {
-                        m.content.push_str(&content);
-                        if !reasoning.is_empty() {
-                            let r = m.reasoning.get_or_insert_with(String::new);
-                            r.push_str(&reasoning);
-                        }
-                    }
-                }
+            ProviderEvent::ContentDelta(text) => {
+                self.apply_stream_text(Some(TextUpdate::Delta(text)), None);
+            }
+            ProviderEvent::ContentSnapshot(text) => {
+                self.apply_stream_text(Some(TextUpdate::Snapshot(text)), None);
+            }
+            ProviderEvent::ReasoningDelta(text) => {
+                self.apply_stream_text(None, Some(TextUpdate::Delta(text)));
+            }
+            ProviderEvent::ReasoningSnapshot(text) => {
+                self.apply_stream_text(None, Some(TextUpdate::Snapshot(text)));
             }
             ProviderEvent::Finished {
                 finish_reason,
@@ -570,6 +606,7 @@ impl SaccadeApp {
         self.queued_tools.clear();
         self.pending_confirm = None;
         self.awaiting_async_tool = None;
+        self.pending_screen_capture = None;
         self.conv.push_user(&text, images);
         self.busy = true;
         self.start_request(ctx);
@@ -614,6 +651,8 @@ impl SaccadeApp {
         // the empty message is never sent to the backend).
         let idx = self.conv.push(ChatMessage::assistant(""));
         self.stream_msg = Some(idx);
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let generation = self.stream_generation;
         self.busy = true;
         self.status = Some("Thinking…".into());
 
@@ -622,7 +661,9 @@ impl SaccadeApp {
         let handle = self.rt.spawn(async move {
             provider
                 .stream_chat(&payload, |ev| {
-                    let _ = tx.send(UiEvent::Provider(ev));
+                    let _ = tx.send(UiEvent::Provider { generation, ev });
+                    // Repaint requests are coalesced by egui into at most one
+                    // frame, so rapid tokens never cause per-token rendering.
                     ctx2.request_repaint();
                 })
                 .await;
@@ -640,6 +681,8 @@ impl SaccadeApp {
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
+        // Invalidate any event already in flight from the cancelled generation.
+        self.stream_generation = self.stream_generation.wrapping_add(1);
         if self.stream_msg.take().is_some() {
             if let Some(last) = self.conv.messages.last() {
                 if last.role == Role::Assistant
@@ -706,6 +749,10 @@ impl SaccadeApp {
             self.spawn_research_tool(call, ctx);
             return;
         }
+        if name == "capture_screen" {
+            self.start_screen_capture(call, ctx);
+            return;
+        }
         let result = tools::execute(&self.tool_ctx(), &name, &args);
         self.finish_tool(call.id, result, ctx);
     }
@@ -726,17 +773,73 @@ impl SaccadeApp {
         });
     }
 
+    /// Model asked for a screen capture (the user already approved it). Hide the
+    /// window now; the capture itself runs at the start of the next frame, once
+    /// the window really is off the screen, so the shot shows what the user sees.
+    fn start_screen_capture(&mut self, call: ToolCall, ctx: &egui::Context) {
+        self.pending_screen_capture = Some(call.id);
+        self.status = Some("Capturing the screen…".into());
+        self.hide_window(ctx);
+        ctx.request_repaint();
+    }
+
+    fn run_screen_capture(&mut self, id: String, ctx: &egui::Context) {
+        // Let DWM finish hiding the window so it is not part of the picture.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let cap = win::capture_monitor_at_cursor();
+        self.show_window(ctx);
+        let result = match cap {
+            Some(cap) => {
+                let s = &self.config.screenshot;
+                match attachments::encode_image(
+                    &cap.image,
+                    s.format,
+                    s.jpeg_quality,
+                    s.max_edge,
+                    Some(cap.label.clone()),
+                ) {
+                    Ok(att) => {
+                        let text = format!(
+                            "Screen captured ({}): {}×{} px. The image is attached in the next message.",
+                            cap.label, att.width, att.height
+                        );
+                        self.finish_tool_with_images(id, Ok(text), vec![att], ctx);
+                        return;
+                    }
+                    Err(e) => Err(format!("screen capture could not be encoded: {e}")),
+                }
+            }
+            None => Err("the screen could not be captured".into()),
+        };
+        self.finish_tool(id, result, ctx);
+    }
+
     fn finish_tool(
         &mut self,
         id: String,
         result: Result<String, String>,
         ctx: &egui::Context,
     ) {
+        self.finish_tool_with_images(id, result, Vec::new(), ctx);
+    }
+
+    fn finish_tool_with_images(
+        &mut self,
+        id: String,
+        result: Result<String, String>,
+        images: Vec<ImageAttachment>,
+        ctx: &egui::Context,
+    ) {
         let content = match result {
             Ok(text) => text,
             Err(e) => format!("Tool error: {e}"),
         };
-        self.conv.push(ChatMessage::tool(id, content));
+        let msg = if images.is_empty() {
+            ChatMessage::tool(id, content)
+        } else {
+            ChatMessage::tool(id, content).with_images(images)
+        };
+        self.conv.push(msg);
         self.process_tools(ctx);
     }
 
@@ -815,9 +918,12 @@ impl SaccadeApp {
         }
         self.conv = Conversation::new();
         self.stream_msg = None;
+        // Drop any straggling events from a previous conversation's request.
+        self.stream_generation = self.stream_generation.wrapping_add(1);
         self.queued_tools.clear();
         self.pending_confirm = None;
         self.awaiting_async_tool = None;
+        self.pending_screen_capture = None;
         self.input.clear();
         self.attachments.clear();
         self.error = None;
@@ -1112,6 +1218,16 @@ impl SaccadeApp {
             }
             Role::Tool => {
                 let content = msg.content.clone();
+                for im in &msg.images {
+                    ui.label(
+                        RichText::new(format!(
+                            "Image: {}",
+                            im.label.clone().unwrap_or_else(|| "screen capture".into())
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
                 egui::CollapsingHeader::new("Tool result")
                     .id_salt(("tool", idx))
                     .default_open(false)
@@ -1167,6 +1283,12 @@ impl eframe::App for SaccadeApp {
         }
 
         self.poll_events(ctx);
+
+        // An approved screen-capture tool call: the window was hidden at the end
+        // of the previous frame, so capture now with the window out of the shot.
+        if let Some(id) = self.pending_screen_capture.take() {
+            self.run_screen_capture(id, ctx);
+        }
 
         // Global Escape dismisses the window and returns focus.
         if self.visible

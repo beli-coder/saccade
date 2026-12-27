@@ -179,6 +179,17 @@ pub fn specs() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "capture_screen",
+                "description": "Capture the screen (the monitor under the mouse cursor) as an image and return it, so you can see what the user is looking at. Call this when the user's request depends on what is on their screen — for example 'what does this error mean', 'what's on my screen', 'look at this', or anything referring to something visible — and the request does not already include a screenshot. The user sees an Allow/Deny prompt before the screen is captured; never call it speculatively or more than once per request.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }),
     ]
 }
 
@@ -204,6 +215,7 @@ pub fn display_call(name: &str, arguments: &str) -> String {
                 "search_files" => str_arg(&v, "query").map(|s| s.to_string()),
                 "copy_to_clipboard" => str_arg(&v, "text").map(|s| truncate(s, 80)),
                 "create_note" => str_arg(&v, "title").map(|s| s.to_string()),
+                "capture_screen" => Some("the screen".to_string()),
                 _ => None,
             };
             let target = brief.unwrap_or_else(|| truncate(arguments, 120));
@@ -221,6 +233,9 @@ pub fn execute(ctx: &ToolContext, name: &str, arguments: &str) -> Result<String,
         serde_json::from_str(arguments)
             .map_err(|e| format!("invalid arguments for {name}: {e}"))?
     };
+    if name == "capture_screen" {
+        return Err("capture_screen needs the screen, so the app runs it through the window".into());
+    }
     match name {
         "calculator" => {
             let expr = str_arg(&args, "expression").ok_or("missing `expression`")?;
@@ -457,6 +472,21 @@ mod tests {
             sympy_timeout_s: 15,
         };
         (ctx, dir)
+    }
+
+    #[test]
+    fn capture_screen_is_advertised_and_confirmed() {
+        let names: Vec<String> = specs()
+            .iter()
+            .filter_map(|v| v["function"]["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(names.contains(&"capture_screen".to_string()));
+        // Screen capture must always go through the Allow/Deny prompt.
+        assert!(requires_confirmation("capture_screen"));
+        assert_eq!(display_call("capture_screen", "{}"), "capture_screen(the screen)");
+        // And it cannot be executed outside the app window path.
+        let (ctx, _dir) = temp_ctx("capture");
+        assert!(execute(&ctx, "capture_screen", "{}").is_err());
     }
 
     #[test]
