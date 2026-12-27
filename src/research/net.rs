@@ -71,9 +71,19 @@ async fn resolve_public(host: &str, port: u16) -> Result<IpAddr, String> {
     Ok(addrs[0].ip())
 }
 
+/// Providers with a documented slower request cadence (arXiv asks for ~3 s).
+fn host_min_interval(host: &str) -> u64 {
+    if host == "arxiv.org" || host.ends_with(".arxiv.org") {
+        3000
+    } else {
+        0
+    }
+}
+
 /// Fetch a URL with the research safety rules. `accept` sets the Accept header.
 pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<Fetched, String> {
     let mut current = url.trim().to_string();
+    let mut rate_limit_retries = 0u8;
     for hop in 0..=MAX_REDIRECTS {
         if let Some(reason) = url_safety_error(&current) {
             return Err(format!("Refused to fetch {current}: {reason}"));
@@ -83,7 +93,7 @@ pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<F
         let port = parsed.port_or_known_default().unwrap_or(443);
         let ip = resolve_public(&host, port).await?;
 
-        throttle(cfg.min_interval_ms).await;
+        throttle(cfg.min_interval_ms.max(host_min_interval(&host))).await;
         crate::ensure_tls_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(6))
@@ -123,6 +133,17 @@ pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<F
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let wait = retry
+                .as_deref()
+                .and_then(|r| r.trim().parse::<u64>().ok())
+                .map(|secs| Duration::from_secs(secs.min(15)))
+                .unwrap_or(Duration::from_secs(3));
+            if rate_limit_retries == 0 && hop < MAX_REDIRECTS && wait <= Duration::from_secs(15) {
+                // One polite retry after the requested wait; never a retry loop.
+                rate_limit_retries += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
             return Err(match retry {
                 Some(r) => format!("HTTP {} rate limit; Retry-After: {r}", status.as_u16()),
                 None => format!("HTTP {} rate limit; slow down and try again later", status.as_u16()),

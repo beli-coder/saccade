@@ -275,6 +275,7 @@ async fn wikidata_entity(cfg: &ResearchConfig, qid: &str) -> Result<String, Stri
             ("ids", qid),
             ("props", "labels|descriptions|aliases|claims"),
             ("languages", "en"),
+            ("languagefallback", "1"),
             ("format", "json"),
             ("utf8", "1"),
         ],
@@ -419,13 +420,14 @@ fn parse_arxiv_entries(body: &str) -> Vec<ArxivEntry> {
 
 pub async fn search_arxiv(cfg: &ResearchConfig, query: &str, limit: usize) -> Result<String, String> {
     let q = format!("all:\"{}\"", query.trim().replace('"', " "));
+    // Note: do not send an explicit `sortBy=relevance` — arXiv answers that
+    // combination with HTTP 429 ("Rate exceeded."); the default ordering works.
     let url = with_query(
         ARXIV_API,
         &[
             ("search_query", &q),
             ("start", "0"),
             ("max_results", &limit.to_string()),
-            ("sortBy", "relevance"),
         ],
     )?;
     let f = safe_get(cfg, &url, "application/atom+xml, application/xml, text/xml").await?;
@@ -459,7 +461,7 @@ pub async fn search_arxiv(cfg: &ResearchConfig, query: &str, limit: usize) -> Re
     let header = if sources.is_empty() {
         format!("No arXiv results for \"{query}\".")
     } else {
-        format!("arXiv results for \"{query}\" (sorted by relevance):")
+        format!("arXiv results for \"{query}\":")
     };
     Ok(results_text(&header, &items, &sources))
 }

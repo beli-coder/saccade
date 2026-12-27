@@ -80,7 +80,7 @@ pub fn specs() -> Vec<Value> {
         ),
         func(
             "search_arxiv",
-            "Search arXiv preprints by relevance. Returns titles, authors, dates, abstracts and arxiv.org links.",
+            "Search arXiv preprints by keywords. Returns titles, authors, dates, abstracts and arxiv.org links.",
             schema(json!({"query": {"type": "string", "description": "Search terms"}, "limit": limit}), &["query"]),
         ),
         func(

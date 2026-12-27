@@ -115,6 +115,16 @@ Safeguards: http(s) only, no userinfo, localhost/internal names and private/loop
 
 Known limitations: English Wikipedia only; no PDF parsing; HTML charset detection is UTF-8/lossy only; Wikidata claims are printed as raw P-ids without labels; Crossref abstracts are often absent; no result caching; SearXNG must have JSON output enabled.
 
+## Verification and known limits
+
+Measured on the Linux development host (2026-12-27):
+
+- `cargo test --lib` (with `SACCADE_TEST_PYTHON` pointing at a SymPy venv): **96 passed, 0 failed**.
+- `cargo check --target x86_64-pc-windows-gnu` type-checks the whole crate including `src/app.rs` and the binary; `cargo build --release --target x86_64-pc-windows-gnu` linked `saccade.exe` at **6.9 MB** (target 15 MB). The executable has **not been run on Windows hardware yet** (no Windows machine was reachable for this build).
+- `cargo run --example research_probe -- --suite` made real calls to the key-less providers: Wikipedia search 0.2 s, Wikipedia read 1.0 s, Wikidata 1.2 s, arXiv read 2.9 s, Crossref search 3.0 s, DOI lookup 0.1 s, PubMed search 2.1 s, PubMed read 1.1 s, webpage read 1.0 s. `web_search` was not exercised (no SearXNG URL configured here).
+- SSRF guard live checks: `http://localtest.me/` (DNS to 127.0.0.1), `http://localhost:8080/`, `http://169.254.169.254/…` and `http://127.0.0.1:52625/v1` were all refused.
+- arXiv's *search* endpoint answered HTTP 429 ("Rate exceeded.") from this shared host IP during the probe even with a 3 s spacing and one Retry-After retry; `read_arxiv` (id lookup) worked. If you see the same from your network, wait and retry.
+
 ## Explicitly out of scope
 
 Remote inference, cloud providers, subscriptions, multi-model orchestration, remote authentication, browser automation, plugin marketplaces, cloud sync, user accounts, social features, usage dashboards, unnecessary customization engines.
