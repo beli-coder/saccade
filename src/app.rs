@@ -4,13 +4,13 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use serde_json::Value;
 
 use crate::attachments;
 use crate::chat::{ChatMessage, Conversation, ImageAttachment, Role, ToolCall};
@@ -33,6 +33,7 @@ const MAX_ATTACHMENTS: usize = 4;
 enum UiEvent {
     Platform(PlatformEvent),
     Provider(ProviderEvent),
+    Models(Result<Vec<String>, String>),
     ToolDone {
         id: String,
         result: Result<String, String>,
@@ -99,6 +100,16 @@ struct SaccadeApp {
     tool_round: usize,
     prev_window: Option<isize>,
     quitting: bool,
+    /// Cached HTTP client for the current backend URL (rebuilt on settings change).
+    provider: Option<(String, Arc<Provider>)>,
+    /// Models reported by the backend's /models endpoint.
+    models: Vec<String>,
+    models_loading: bool,
+    models_error: Option<String>,
+    /// When the user pressed Enter and the message entered the request path.
+    send_started: Option<Instant>,
+    /// Whether the first streamed token latency has been logged for this turn.
+    first_token_logged: bool,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -190,10 +201,53 @@ impl SaccadeApp {
             tool_round: 0,
             prev_window: None,
             quitting: false,
+            provider: None,
+            models: Vec::new(),
+            models_loading: false,
+            models_error: None,
+            send_started: None,
+            first_token_logged: false,
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
+        app.refresh_models(ctx);
         app
+    }
+
+    /// HTTP client for the configured backend, reused across turns so a send
+    /// does not pay client (and TLS) construction or DPAPI lookup every time.
+    fn provider(&mut self) -> Result<Arc<Provider>, String> {
+        if let Some((url, p)) = &self.provider {
+            if url == &self.config.backend.base_url {
+                return Ok(Arc::clone(p));
+            }
+        }
+        let api_key = secrets::get(API_KEY_SECRET);
+        let p = Arc::new(Provider::new(&self.config.backend.base_url, api_key)?);
+        self.provider = Some((self.config.backend.base_url.clone(), Arc::clone(&p)));
+        Ok(p)
+    }
+
+    /// Ask the backend for its model list in the background.
+    fn refresh_models(&mut self, ctx: &egui::Context) {
+        if self.models_loading {
+            return;
+        }
+        let provider = match self.provider() {
+            Ok(p) => p,
+            Err(e) => {
+                self.models_error = Some(e);
+                return;
+            }
+        };
+        self.models_loading = true;
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        self.rt.spawn(async move {
+            let result = provider.list_models().await;
+            let _ = tx.send(UiEvent::Models(result));
+            ctx2.request_repaint();
+        });
     }
 
     // ----------------------------------------------------------------- event pump
@@ -203,6 +257,18 @@ impl SaccadeApp {
             match ev {
                 UiEvent::Platform(pe) => self.handle_platform(pe, ctx),
                 UiEvent::Provider(pe) => self.handle_provider(pe, ctx),
+                UiEvent::Models(result) => {
+                    self.models_loading = false;
+                    match result {
+                        Ok(list) => {
+                            self.models = list;
+                            self.models_error = None;
+                        }
+                        Err(e) => {
+                            self.models_error = Some(e);
+                        }
+                    }
+                }
                 UiEvent::ToolDone { id, result } => {
                     self.awaiting_async_tool = None;
                     self.finish_tool(id, result, ctx);
@@ -275,6 +341,15 @@ impl SaccadeApp {
     fn handle_provider(&mut self, ev: ProviderEvent, ctx: &egui::Context) {
         match ev {
             ProviderEvent::Delta { content, reasoning } => {
+                if !self.first_token_logged {
+                    self.first_token_logged = true;
+                    if let Some(t0) = self.send_started {
+                        logging::info(&format!(
+                            "enter→first token: {} ms",
+                            t0.elapsed().as_millis()
+                        ));
+                    }
+                }
                 if self.stream_msg.is_none() {
                     let idx = self.conv.push(ChatMessage::assistant(""));
                     self.stream_msg = Some(idx);
@@ -460,7 +535,11 @@ impl SaccadeApp {
         if text.is_empty() && images.is_empty() {
             return;
         }
+        if self.send_started.is_none() {
+            self.send_started = Some(Instant::now());
+        }
         self.input.clear();
+        self.focus_input = true;
         self.error = None;
         self.tool_round = 0;
         self.queued_tools.clear();
@@ -473,8 +552,8 @@ impl SaccadeApp {
 
     fn start_request(&mut self, ctx: &egui::Context) {
         self.error = None;
-        let api_key = secrets::get(API_KEY_SECRET);
-        let provider = match Provider::new(&self.config.backend.base_url, api_key) {
+        self.first_token_logged = false;
+        let provider = match self.provider() {
             Ok(p) => p,
             Err(e) => {
                 self.busy = false;
@@ -524,6 +603,12 @@ impl SaccadeApp {
                 .await;
         });
         self.stream_abort = Some(handle.abort_handle());
+        if let Some(t0) = self.send_started {
+            logging::info(&format!(
+                "enter→request spawned: {} ms",
+                t0.elapsed().as_millis()
+            ));
+        }
     }
 
     fn cancel_stream(&mut self, ctx: &egui::Context) {
@@ -679,8 +764,10 @@ impl SaccadeApp {
                     .with_ephemeral(new_cfg.history.ephemeral)
                     .with_retention_days(new_cfg.history.retention_days);
                 self.config = new_cfg;
+                self.provider = None;
                 self.show_settings = false;
                 self.error = None;
+                self.refresh_models(ctx);
                 self.status = Some(match secret_result {
                     Ok(()) => "Settings saved. Shortcut changes apply after a restart.".into(),
                     Err(e) => format!("Settings saved, but the API key could not be stored: {e}"),
@@ -901,7 +988,7 @@ impl SaccadeApp {
                             if ui.small_button(label).on_hover_text("Open").clicked() {
                                 load_id = Some(m.id.clone());
                             }
-                            if ui.small_button("🗑").on_hover_text("Delete").clicked() {
+                            if ui.small_button("Delete").clicked() {
                                 delete_id = Some(m.id.clone());
                             }
                         });
@@ -951,7 +1038,7 @@ impl SaccadeApp {
                                 .label
                                 .clone()
                                 .unwrap_or_else(|| format!("image {}×{}", im.width, im.height));
-                            ui.label(RichText::new(format!("🖼 {label}")).small().weak());
+                            ui.label(RichText::new(format!("Image: {label}")).small().weak());
                         }
                     });
                 }
@@ -976,7 +1063,7 @@ impl SaccadeApp {
                 }
                 for call in &msg.tool_calls {
                     let summary = call_summary(&call.function.name, &call.function.arguments);
-                    ui.label(RichText::new(format!("⚙ {summary}")).small().weak());
+                    ui.label(RichText::new(format!("Tool: {summary}")).small().weak());
                 }
                 if !msg.content.is_empty() {
                     if ui.small_button("Copy").clicked() {
@@ -1066,6 +1153,8 @@ impl eframe::App for SaccadeApp {
             self.attach_file_path(&p);
         }
 
+        let mut picked_model: Option<String> = None;
+        let mut refresh_list = false;
         egui::Panel::top("header").show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Saccade").strong());
@@ -1084,17 +1173,62 @@ impl eframe::App for SaccadeApp {
                         self.error = Some(format!("mode not saved: {e}"));
                     }
                 }
+                // Model selector: live list from the backend's /models, with the
+                // configured model always shown as the current selection.
+                let current_model = self.config.backend.model.clone();
+                let shown = if current_model.chars().count() > 22 {
+                    format!("{}…", current_model.chars().take(21).collect::<String>())
+                } else {
+                    current_model.clone()
+                };
+                egui::ComboBox::from_id_salt("header-model")
+                    .width(158.0)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if self.models.is_empty() {
+                            let msg = if self.models_loading {
+                                "Loading models…"
+                            } else {
+                                "No model list from the backend"
+                            };
+                            ui.label(RichText::new(msg).weak());
+                            ui.label(RichText::new(&current_model).small().weak());
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    for m in &self.models {
+                                        if ui
+                                            .selectable_label(m == &current_model, m.as_str())
+                                            .clicked()
+                                        {
+                                            picked_model = Some(m.clone());
+                                        }
+                                    }
+                                    if !self.models.iter().any(|m| m == &current_model) {
+                                        let _ = ui.selectable_label(true, current_model.as_str());
+                                    }
+                                });
+                        }
+                        if let Some(e) = &self.models_error {
+                            ui.label(RichText::new(e).small().color(Color32::from_rgb(240, 120, 100)));
+                        }
+                        ui.separator();
+                        if ui.button("Refresh list").clicked() {
+                            refresh_list = true;
+                        }
+                    });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("✕").on_hover_text("Hide (Esc)").clicked() {
+                    if header_button(ui, HeaderIcon::Close, None, "Hide (Esc)") {
                         self.dismiss(ctx);
                     }
-                    if ui.button("⚙").on_hover_text("Settings").clicked() {
+                    if header_button(ui, HeaderIcon::Settings, None, "Settings") {
                         self.open_settings();
                     }
-                    if ui.button("🕘").on_hover_text("History").clicked() {
+                    if header_button(ui, HeaderIcon::History, None, "History") {
                         self.show_history = !self.show_history;
                     }
-                    if ui.button("＋ New").on_hover_text("New conversation").clicked() {
+                    if header_button(ui, HeaderIcon::Plus, Some("New"), "New conversation") {
                         self.new_conversation(ctx);
                     }
                 });
@@ -1106,6 +1240,19 @@ impl eframe::App for SaccadeApp {
                 ui.label(RichText::new(st).small().weak());
             }
         });
+        if refresh_list {
+            self.models_error = None;
+            self.refresh_models(ctx);
+        }
+        if let Some(m) = picked_model {
+            if m != self.config.backend.model {
+                self.config.backend.model = m.clone();
+                self.status = Some(format!("Model: {m}"));
+                if let Err(e) = self.config.save(&self.config_path) {
+                    self.error = Some(format!("model not saved: {e}"));
+                }
+            }
+        }
 
         egui::Panel::bottom("composer").show(root_ui, |ui| {
             // Attachment chips (indicator before anything is sent).
@@ -1118,7 +1265,7 @@ impl eframe::App for SaccadeApp {
                             .clone()
                             .unwrap_or_else(|| format!("image {}×{}", att.width, att.height));
                         if ui
-                            .small_button(format!("🖼 {label} ✕"))
+                            .small_button(format!("{label}  ×"))
                             .on_hover_text("Remove attachment")
                             .clicked()
                         {
@@ -1131,10 +1278,37 @@ impl eframe::App for SaccadeApp {
                 });
             }
             ui.add(egui::Label::new(self.input.as_str()).wrap()); // no-op sizing hint
+            // Enter sends immediately: take the Enter press out of the event
+            // queue before the multiline TextEdit sees it (so no newline is
+            // inserted), then send in this same frame. Shift+Enter still adds
+            // a line break.
+            let can_send = !self.show_settings
+                && !self.show_history
+                && self.pending_confirm.is_none();
+            let enter_pressed = can_send
+                && !self.busy
+                && ui.input_mut(|i| {
+                    let plain_enter = |e: &egui::Event| {
+                        matches!(
+                            e,
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command
+                        )
+                    };
+                    let pressed = i.events.iter().any(plain_enter);
+                    if pressed {
+                        i.events.retain(|e| !plain_enter(e));
+                    }
+                    pressed
+                });
             let resp = ui.add(
                 egui::TextEdit::multiline(&mut self.input)
                     .id(egui::Id::new(INPUT_ID))
-                    .hint_text("Ask about anything on screen… (Enter to send)")
+                    .hint_text("Ask about anything on screen… (Enter sends · Shift+Enter new line)")
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             );
@@ -1142,14 +1316,13 @@ impl eframe::App for SaccadeApp {
                 resp.request_focus();
                 self.focus_input = false;
             }
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
                 if self.busy {
                     if ui.button("Stop").clicked() {
                         self.cancel_stream(ctx);
                     }
                     ui.label(RichText::new("Streaming…").small().weak());
-                } else if ui.button("Send").clicked() || enter {
+                } else if ui.button("Send").clicked() || enter_pressed {
                     self.send(ctx);
                 }
                 if ui.button("Paste image").on_hover_text("Attach the image on the clipboard").clicked() {
@@ -1229,4 +1402,92 @@ impl eframe::App for SaccadeApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
+}
+
+/// Painted vector icons for the header, so the buttons never depend on an emoji
+/// or symbol font being present on the machine.
+#[derive(Clone, Copy)]
+enum HeaderIcon {
+    Plus,
+    History,
+    Settings,
+    Close,
+}
+
+fn paint_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: HeaderIcon,
+    fg: Color32,
+    bg: Color32,
+) {
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.7, fg);
+    let r = 5.5;
+    match icon {
+        HeaderIcon::Plus => {
+            painter.line_segment([egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)], stroke);
+            painter.line_segment([egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)], stroke);
+        }
+        HeaderIcon::Close => {
+            let d = 4.4;
+            painter.line_segment([egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)], stroke);
+            painter.line_segment([egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)], stroke);
+        }
+        HeaderIcon::History => {
+            painter.circle_stroke(c, 5.6, stroke);
+            painter.line_segment([c, egui::pos2(c.x, c.y - 3.6)], stroke);
+            painter.line_segment([c, egui::pos2(c.x + 2.6, c.y + 0.9)], stroke);
+        }
+        HeaderIcon::Settings => {
+            // Three horizontal sliders with knobs.
+            for (dy, knob) in [(-4.6f32, 2.6f32), (0.0, -2.2), (4.6, 1.2)] {
+                let y = c.y + dy;
+                let kx = c.x + knob;
+                painter.line_segment([egui::pos2(c.x - r, y), egui::pos2(kx - 2.4, y)], stroke);
+                painter.line_segment([egui::pos2(kx + 2.4, y), egui::pos2(c.x + r, y)], stroke);
+                painter.circle(egui::pos2(kx, y), 2.4, bg, stroke);
+            }
+        }
+    }
+}
+
+fn header_button(
+    ui: &mut egui::Ui,
+    icon: HeaderIcon,
+    label: Option<&str>,
+    tip: &str,
+) -> bool {
+    let width = if label.is_some() { 64.0 } else { 32.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    let resp = resp.on_hover_text(tip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let visuals = ui.style().interact(&resp);
+    let fill = visuals.weak_bg_fill;
+    let fg = visuals.fg_stroke.color;
+    let radius = egui::CornerRadius::same(6);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        painter.rect_stroke(rect, radius, visuals.bg_stroke, egui::StrokeKind::Inside);
+    }
+    let icon_rect = if let Some(text) = label {
+        painter.text(
+            egui::pos2(rect.left() + 30.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(14.0),
+            fg,
+        );
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 7.0, rect.top()),
+            egui::pos2(rect.left() + 25.0, rect.bottom()),
+        )
+    } else {
+        rect
+    };
+    paint_icon(painter, icon_rect, icon, fg, fill);
+    resp.clicked()
 }

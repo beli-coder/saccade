@@ -41,6 +41,19 @@ SACCADE_TEST_PYTHON=/path/to/sympy-venv/bin/python cargo test --lib   # 96 unit 
 cargo run --example research_probe -- --suite                        # live provider probe
 ```
 
+## Keys
+
+Global shortcuts (configurable in Settings, applied after a restart):
+
+| Shortcut | Action |
+|---|---|
+| `Alt+Q` | Open Saccade and focus the prompt |
+| `Alt+Shift+Q` | Capture the current window and open Saccade with it attached |
+| `Ctrl+Alt+Q` | Start the region selector, then open Saccade with the crop attached |
+| `Ctrl+Shift+Q` | Take the selected text from the foreground window into the prompt |
+
+Inside the window: **Enter sends** the message immediately (Shift+Enter adds a newline), **Escape** hides the window and returns focus, the tray menu has Show / Settings / Quit. The header buttons (New, History, Settings, Hide) are painted vector icons, so they do not depend on any symbol font being installed. Next to the research mode there is a **model selector** filled from the backend's `/models` endpoint (with a Refresh entry); picking a model saves it to the config.
+
 ## What it does
 
 Saccade answers quick questions about what is on your screen, using a model running on your own laptop's NPU:
