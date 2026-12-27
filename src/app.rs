@@ -856,7 +856,7 @@ impl SaccadeApp {
                                 ui.selectable_value(&mut d.research.mode, config::SearchMode::Automatic, "Automatic — model decides");
                                 ui.selectable_value(&mut d.research.mode, config::SearchMode::Research, "Research — cite sources");
                             });
-                        ui.label("SearXNG base URL for web_search (empty = off; e.g. http://localhost:8888)");
+                        ui.label("SearXNG base URL for web_search (empty = off; e.g. http://localhost:8888 or your tailnet https://host.ts.net:8888 — this configured host may be on a private/tailnet address)");
                         ui.text_edit_singleline(&mut d.research.searxng_url);
                         ui.label("Contact for User-Agent (optional email/URL, requested by scholarly APIs)");
                         ui.text_edit_singleline(&mut d.research.user_agent_contact);

@@ -144,7 +144,7 @@ Off by default (mode **Offline**). Modes: Offline / Automatic / Research (asks t
 
 | Tool | Source | Notes |
 |---|---|---|
-| `web_search` | SearXNG JSON API (your instance, `research.searxng_url`) | empty by default; URL must be set in Settings |
+| `web_search` | SearXNG JSON API (your instance, `research.searxng_url`) | empty by default; URL must be set in Settings (may be a loopback, LAN or tailnet/Tailscale Serve address) |
 | `search_wikipedia`, `read_wikipedia` | en.wikipedia.org Action API | plain-text extracts |
 | `query_wikidata` | wikidata.org API | search or Q-id record, claims as P-ids |
 | `search_arxiv`, `read_arxiv` | export.arxiv.org Atom API | metadata/abstract only, no PDF download |
@@ -152,7 +152,9 @@ Off by default (mode **Offline**). Modes: Offline / Automatic / Research (asks t
 | `search_pubmed`, `read_pubmed` | NCBI E-utilities | PMID search; abstract text |
 | `read_webpage` | direct HTTP(S) | HTML → text, query-based passage selection |
 
-Safeguards: http(s) only, no userinfo, localhost/internal names and private/loopback/link-local/CGNAT/multicast targets refused, redirects (max 4) re-validated per hop, resolved address pinned, 4 MB response cap, per-request timeout, minimum request spacing (`research.min_interval_ms`, default 1000), HTTP 429/503 surfaced with Retry-After, output framed as external content, stable `[S#]` citations, no invented citations allowed.
+Safeguards: http(s) only, no userinfo, localhost/internal names and private/loopback/link-local/CGNAT/multicast targets refused, redirects (max 4) re-validated per hop, resolved address pinned, 4 MB response cap, per-request timeout, minimum request spacing (`research.min_interval_ms`, default 1000; 3 s for arXiv), HTTP 429/503 get one polite wait-then-retry and then surface Retry-After, output framed as external content, stable `[S#]` citations, no invented citations allowed.
+
+One deliberate exception to the address rule: the SearXNG URL you type into Settings is trusted as an endpoint, so it may be on `localhost`, a LAN address, or a tailnet address such as `https://scabbers.tail412327.ts.net:8888`. Only that exact scheme://host:port origin is exempt; the same host reached through `read_webpage` is still refused.
 
 Known limitations: English Wikipedia only; no PDF parsing; HTML charset detection is UTF-8/lossy only; Wikidata claims are printed as raw P-ids without labels; Crossref abstracts are often absent; no result caching; SearXNG must have JSON output enabled.
 
@@ -162,9 +164,9 @@ Measured on the Linux development host (2026-12-27):
 
 - `cargo test --lib` (with `SACCADE_TEST_PYTHON` pointing at a SymPy venv): **96 passed, 0 failed**.
 - `cargo check --target x86_64-pc-windows-gnu` type-checks the whole crate including `src/app.rs` and the binary; `cargo build --release --target x86_64-pc-windows-gnu` linked `saccade.exe` at **6.9 MB** (target 15 MB). The executable has **not been run on Windows hardware yet** (no Windows machine was reachable for this build).
-- `cargo run --example research_probe -- --suite` made real calls to the key-less providers: Wikipedia search 0.2 s, Wikipedia read 1.0 s, Wikidata 1.2 s, arXiv read 2.9 s, Crossref search 3.0 s, DOI lookup 0.1 s, PubMed search 2.1 s, PubMed read 1.1 s, webpage read 1.0 s. `web_search` was not exercised (no SearXNG URL configured here).
-- SSRF guard live checks: `http://localtest.me/` (DNS to 127.0.0.1), `http://localhost:8080/`, `http://169.254.169.254/…` and `http://127.0.0.1:52625/v1` were all refused.
-- arXiv's *search* endpoint answered HTTP 429 ("Rate exceeded.") from this shared host IP during the probe even with a 3 s spacing and one Retry-After retry; `read_arxiv` (id lookup) worked. If you see the same from your network, wait and retry.
+- `SACCADE_SEARXNG_URL=https://scabbers.tail412327.ts.net:8888 cargo run --example research_probe -- --suite`: **11/11 providers answered** — SearXNG web search 1.25 s, Wikipedia search 1.3 s, Wikipedia read 0.2 s, Wikidata 1.2 s, arXiv search 3.0 s, arXiv read 2.7 s, Crossref search 3.5 s, DOI lookup 0.1 s, PubMed search 2.2 s, PubMed read 1.0 s, webpage read 1.1 s. (Times include the minimum request spacing.)
+- SSRF guard live checks: `http://localtest.me/` (DNS to 127.0.0.1), `http://localhost:8080/`, `http://169.254.169.254/…`, `http://127.0.0.1:52625/v1`, and `read_webpage` on the SearXNG host `https://scabbers.tail412327.ts.net:8888/healthz` or its tailnet IP were all refused.
+- arXiv's *search* endpoint returned HTTP 429 ("Rate exceeded.") from one shared host IP in an earlier run, and answered normally (3.0 s) in the later run; if you see 429, wait and retry.
 
 ## Explicitly out of scope
 

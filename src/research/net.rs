@@ -71,6 +71,53 @@ async fn resolve_public(host: &str, port: u16) -> Result<IpAddr, String> {
     Ok(addrs[0].ip())
 }
 
+/// The SearXNG endpoint is typed into Settings by the user (never proposed by
+/// the model), so it may live on a tailnet/Tailscale (100.64/10), LAN or
+/// loopback address — e.g. `http://localhost:8888` or a Tailscale Serve URL.
+/// Only that exact scheme://host:port origin gets the exemption; every other
+/// request (model-supplied webpages, provider APIs, redirect targets) must
+/// still resolve to public addresses.
+fn trusted_searxng_origin(cfg: &ResearchConfig) -> Option<reqwest::Url> {
+    let raw = cfg.searxng_url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let u = reqwest::Url::parse(raw).ok()?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return None;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    if u.host_str().map(str::is_empty).unwrap_or(true) {
+        return None;
+    }
+    Some(u)
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Resolve a host for a trusted (user-configured) endpoint without the
+/// public-address requirement. DNS rebinding is still handled by pinning the
+/// resolved address for the connection.
+async fn resolve_trusted(host: &str, port: u16) -> Result<IpAddr, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("could not resolve {host}: {e}"))?
+        .collect();
+    addrs
+        .first()
+        .map(|a| a.ip())
+        .ok_or_else(|| format!("{host} did not resolve to any address"))
+}
+
 /// Providers with a documented slower request cadence (arXiv asks for ~3 s).
 fn host_min_interval(host: &str) -> u64 {
     if host == "arxiv.org" || host.ends_with(".arxiv.org") {
@@ -84,14 +131,25 @@ fn host_min_interval(host: &str) -> u64 {
 pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<Fetched, String> {
     let mut current = url.trim().to_string();
     let mut rate_limit_retries = 0u8;
+    let trusted_origin = trusted_searxng_origin(cfg);
     for hop in 0..=MAX_REDIRECTS {
-        if let Some(reason) = url_safety_error(&current) {
-            return Err(format!("Refused to fetch {current}: {reason}"));
-        }
         let parsed = reqwest::Url::parse(&current).map_err(|e| format!("invalid URL: {e}"))?;
+        let trusted = trusted_origin
+            .as_ref()
+            .map(|o| same_origin(&parsed, o))
+            .unwrap_or(false);
+        if !trusted {
+            if let Some(reason) = url_safety_error(&current) {
+                return Err(format!("Refused to fetch {current}: {reason}"));
+            }
+        }
         let host = parsed.host_str().ok_or("URL has no host")?.to_string();
         let port = parsed.port_or_known_default().unwrap_or(443);
-        let ip = resolve_public(&host, port).await?;
+        let ip = if trusted {
+            resolve_trusted(&host, port).await?
+        } else {
+            resolve_public(&host, port).await?
+        };
 
         throttle(cfg.min_interval_ms.max(host_min_interval(&host))).await;
         crate::ensure_tls_provider();
@@ -207,4 +265,44 @@ pub async fn get_json(cfg: &ResearchConfig, url: &str) -> Result<Value, String> 
 
 pub fn host_label(url: &str) -> String {
     super::extract::host_of(url).unwrap_or_else(|| "server".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with(url: &str) -> ResearchConfig {
+        let mut c = ResearchConfig::default();
+        c.searxng_url = url.into();
+        c
+    }
+
+    #[test]
+    fn searxng_origin_matches_only_its_own_origin() {
+        let cfg = cfg_with("https://scabbers.tail412327.ts.net:8888");
+        let origin = trusted_searxng_origin(&cfg).unwrap();
+        let same = reqwest::Url::parse("https://scabbers.tail412327.ts.net:8888/search?q=x&format=json").unwrap();
+        let other_host = reqwest::Url::parse("https://example.com:8888/search?q=x").unwrap();
+        let other_port = reqwest::Url::parse("https://scabbers.tail412327.ts.net:9999/search").unwrap();
+        let other_scheme = reqwest::Url::parse("http://scabbers.tail412327.ts.net:8888/search").unwrap();
+        assert!(same_origin(&same, &origin));
+        assert!(!same_origin(&other_host, &origin));
+        assert!(!same_origin(&other_port, &origin));
+        assert!(!same_origin(&other_scheme, &origin));
+    }
+
+    #[test]
+    fn no_searxng_url_means_no_trusted_origin() {
+        assert!(trusted_searxng_origin(&cfg_with("")).is_none());
+        assert!(trusted_searxng_origin(&cfg_with("ftp://host:8888")).is_none());
+        assert!(trusted_searxng_origin(&cfg_with("http://user:pw@localhost:8888")).is_none());
+        assert!(trusted_searxng_origin(&cfg_with("http://localhost:8888")).is_some());
+    }
+
+    #[test]
+    fn tailnet_address_is_still_not_public() {
+        use super::super::extract::is_public_ip;
+        let ip: IpAddr = "100.99.222.50".parse().unwrap();
+        assert!(!is_public_ip(ip));
+    }
 }
