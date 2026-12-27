@@ -13,6 +13,34 @@ Saccade is a single, small Rust executable that lives quietly in memory and wake
 
 The source tree now contains the full application: the Windows UI (`src/app.rs`, egui/eframe 0.38), Win32 platform layer (`src/platform/win.rs`: global hotkeys, tray, window/monitor/region capture, clipboard text, DPAPI), the local OpenAI-compatible streaming client (`src/provider.rs`), conversation store, config, markdown/math rendering, and the local tool set. Unit tests (`cargo test --lib`) pass on the development host; the Windows target type-checks with `cargo check --target x86_64-pc-windows-gnu` and has not yet been run on Windows hardware. Notes and screenshots are captured only on explicit hotkeys, and the backend URL must be loopback.
 
+## Get the binary
+
+A pre-alpha `saccade.exe` (Windows x64, 6.9 MB, no installer, no dependencies to install) is attached to the latest [GitHub Release](../../releases). Download it, put it in a folder of your choice, and run it.
+
+What to expect on first launch:
+- A window appears; the prompt box is focused. Escape hides it, and closing the window hides it to the tray instead of quitting.
+- Chat needs an OpenAI-compatible backend. The default is `http://127.0.0.1:52625/v1` (FastFlowLM). The endpoint and model are editable in Settings; until a backend answers, the app shows the connection error.
+- Units 2–4 of the build: the API key (if the backend wants one) is stored with Windows DPAPI in `secrets.dat` beside the config, never in logs.
+- Nothing leaves your machine unless you switch web research on.
+
+## Build from source
+
+Requires Rust (edition 2024, rustc 1.95+) and, for the cross-build, `x86_64-w64-mingw32-gcc`.
+
+```sh
+# native Windows build
+cargo build --release
+# from a Linux host to Windows
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+Output: `target/release/saccade.exe` (or `target/x86_64-pc-windows-gnu/release/saccade.exe`).
+
+```sh
+SACCADE_TEST_PYTHON=/path/to/sympy-venv/bin/python cargo test --lib   # 96 unit tests
+cargo run --example research_probe -- --suite                        # live provider probe
+```
+
 ## What it does
 
 Saccade answers quick questions about what is on your screen, using a model running on your own laptop's NPU:
