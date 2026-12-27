@@ -196,7 +196,11 @@ pub fn specs() -> Vec<Value> {
 /// Whether a tool call must be confirmed by the user before running.
 pub fn requires_confirmation(name: &str) -> bool {
     // calculator and sympy are pure local math: read-only and side-effect free.
-    !matches!(name, "calculator" | "sympy")
+    // capture_screen and the web-research tools are also unprompted (owner
+    // decision, 2026-12-27): the screen grab stays local and the research tools
+    // only read public web pages.
+    !matches!(name, "calculator" | "sympy" | "capture_screen")
+        && !crate::research::is_research_tool(name)
 }
 
 pub fn display_call(name: &str, arguments: &str) -> String {
@@ -475,18 +479,25 @@ mod tests {
     }
 
     #[test]
-    fn capture_screen_is_advertised_and_confirmed() {
+    fn capture_screen_is_advertised_and_auto_approved() {
         let names: Vec<String> = specs()
             .iter()
             .filter_map(|v| v["function"]["name"].as_str().map(|s| s.to_string()))
             .collect();
         assert!(names.contains(&"capture_screen".to_string()));
-        // Screen capture must always go through the Allow/Deny prompt.
-        assert!(requires_confirmation("capture_screen"));
+        // Owner decision 2026-12-27: screen capture and web research run
+        // without an Allow/Deny prompt.
+        assert!(!requires_confirmation("capture_screen"));
         assert_eq!(display_call("capture_screen", "{}"), "capture_screen(the screen)");
-        // And it cannot be executed outside the app window path.
+        // It still cannot be executed outside the app window path.
         let (ctx, _dir) = temp_ctx("capture");
         assert!(execute(&ctx, "capture_screen", "{}").is_err());
+        // Every research tool is prompt-free too; side-effecting local tools are not.
+        for name in ["web_search", "read_webpage", "search_wikipedia", "read_arxiv", "search_pubmed"] {
+            assert!(!requires_confirmation(name), "{name} should be unprompted");
+        }
+        assert!(requires_confirmation("open_app"));
+        assert!(requires_confirmation("copy_to_clipboard"));
     }
 
     #[test]

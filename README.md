@@ -143,9 +143,9 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full specification.
 
 ## Local tools
 
-Opt-in (`tools.enabled`) and model-initiated; side-effecting tools need in-app confirmation.
+Opt-in (`tools.enabled`) and model-initiated; side-effecting tools need in-app confirmation, except the pure-math tools, `capture_screen` and the web-research tools, which run without a prompt (owner decision).
 
-`calculator`, `sympy` (no confirmation — pure math), `open_app`, `open_path`, `open_url`, `search_files`, `read_text_file`, `copy_to_clipboard`, `create_note`, `capture_screen`. `capture_screen` lets the model look at the screen when it decides the request needs it ("what does this error mean", "what's on my screen"); it always asks Allow/Deny, hides the Saccade window for the shot so the capture shows what was behind it, captures the monitor under the cursor, and returns the image to the model as a tool result (sent on as an image part in the following user message, since chat completions has no image slot in `tool` messages). There is no shell tool. SymPy runs through a local Python interpreter (`tools.python_path`, auto-detected when empty, `tools.sympy_timeout_s` timeout) and accepts only whitelisted operations with validated arguments.
+`calculator`, `sympy` (no confirmation — pure math), `open_app`, `open_path`, `open_url`, `search_files`, `read_text_file`, `copy_to_clipboard`, `create_note`, `capture_screen`. `capture_screen` lets the model look at the screen when it decides the request needs it ("what does this error mean", "what's on my screen"); it runs without an Allow/Deny prompt (like the web-research tools), hides the Saccade window for the shot so the capture shows what was behind it, captures the monitor under the cursor, and returns the image to the model as a tool result (sent on as an image part in the following user message, since chat completions has no image slot in `tool` messages). There is no shell tool. SymPy runs through a local Python interpreter (`tools.python_path`, auto-detected when empty, `tools.sympy_timeout_s` timeout) and accepts only whitelisted operations with validated arguments.
 
 ## Optional web research
 
