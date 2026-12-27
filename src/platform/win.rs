@@ -773,7 +773,8 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         let value_name = wide("Saccade");
         let result = if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-            let quoted = format!("\"{}\"", exe.display());
+            // `--hidden` keeps the login start in the tray until a hotkey opens it.
+            let quoted = format!("\"{}\" --hidden", exe.display());
             let value = wide(&quoted);
             RegSetValueExW(
                 key,

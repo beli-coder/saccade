@@ -52,6 +52,8 @@ Global shortcuts (configurable in Settings, applied after a restart):
 | `Ctrl+Alt+Q` | Start the region selector, then open Saccade with the crop attached |
 | `Ctrl+Shift+Q` | Take the selected text from the foreground window into the prompt |
 
+**Start with Windows** is a checkbox in Settings → Appearance. It writes the standard per-user Run entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Saccade`) pointing at the executable that is running, with `--hidden`, so sign-in starts the app in the tray with no window and `Alt+Q` opens it instantly. There is no Windows service, no admin rights, and no scheduled task; unchecking removes the entry. To remove the app entirely: quit it from the tray, delete the exe, and optionally delete `%APPDATA%\Saccade` (config, chats, notes, logs, encrypted key).
+
 Inside the window: **Enter sends** the message immediately (Shift+Enter adds a newline), **Escape** hides the window and returns focus, the tray menu has Show / Settings / Quit. The header buttons (New, History, Settings, Hide) are painted vector icons, so they do not depend on any symbol font being installed. Next to the research mode there is a **model selector** filled from the backend's `/models` endpoint (with a Refresh entry); picking a model saves it to the config.
 
 ## What it does

@@ -7,5 +7,8 @@ fn main() {
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
-    saccade::app::run()
+    // `--hidden` is used by the per-user autostart entry: start in the tray
+    // with no window until a hotkey (or the tray menu) asks for it.
+    let hidden = std::env::args().any(|a| a == "--hidden");
+    saccade::app::run(hidden)
 }

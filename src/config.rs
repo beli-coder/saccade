@@ -303,6 +303,9 @@ pub struct UiConfig {
     /// Last known window outer position (physical pixels), restored on show.
     pub position: Option<[i32; 2]>,
     pub size: Option<[u32; 2]>,
+    /// Per-user Windows Run entry (`HKCU\...\Run\Saccade`): start hidden in
+    /// the tray at sign-in so the hotkey is always available.
+    pub start_with_windows: bool,
 }
 
 impl Default for UiConfig {
@@ -316,6 +319,7 @@ impl Default for UiConfig {
             remember_position: true,
             position: None,
             size: None,
+            start_with_windows: false,
         }
     }
 }

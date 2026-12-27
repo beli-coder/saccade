@@ -40,7 +40,7 @@ enum UiEvent {
     },
 }
 
-pub fn run() -> eframe::Result {
+pub fn run(hidden: bool) -> eframe::Result {
     let config_path = config::config_path();
     let (config, warn) = Config::load(&config_path);
     logging::init(
@@ -55,6 +55,7 @@ pub fn run() -> eframe::Result {
             .with_app_id("saccade")
             .with_inner_size([config.ui.width, config.ui.max_height.min(900.0)])
             .with_min_inner_size([320.0, 240.0])
+            .with_visible(!hidden)
             .with_always_on_top(),
         ..Default::default()
     };
@@ -67,6 +68,7 @@ pub fn run() -> eframe::Result {
                 &cc.egui_ctx,
                 config,
                 warn2,
+                hidden,
             )))
         }),
     )
@@ -121,7 +123,7 @@ fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
 }
 
 impl SaccadeApp {
-    fn new(ctx: &egui::Context, config: Config, warn: Option<String>) -> Self {
+    fn new(ctx: &egui::Context, config: Config, warn: Option<String>, hidden: bool) -> Self {
         let config_path = config::config_path();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -169,8 +171,11 @@ impl SaccadeApp {
         if let Some(w) = warn {
             status = Some(w);
         }
+        let mut start_visible = !hidden;
         if let Err(e) = platform_result {
             status = Some(format!("Hotkeys/tray unavailable: {e}"));
+            // A hidden start with no tray would be unreachable; show the window.
+            start_visible = true;
         }
 
         let mut app = Self {
@@ -181,10 +186,10 @@ impl SaccadeApp {
             rt,
             tx,
             rx,
-            visible: true,
+            visible: start_visible,
             input: String::new(),
             attachments: Vec::new(),
-            focus_input: true,
+            focus_input: start_visible,
             busy: false,
             stream_msg: None,
             stream_abort: None,
@@ -763,14 +768,18 @@ impl SaccadeApp {
                 self.store = ConversationStore::new(config::conversations_dir())
                     .with_ephemeral(new_cfg.history.ephemeral)
                     .with_retention_days(new_cfg.history.retention_days);
+                let autostart_result = win::set_autostart(new_cfg.ui.start_with_windows);
                 self.config = new_cfg;
                 self.provider = None;
                 self.show_settings = false;
                 self.error = None;
                 self.refresh_models(ctx);
-                self.status = Some(match secret_result {
-                    Ok(()) => "Settings saved. Shortcut changes apply after a restart.".into(),
-                    Err(e) => format!("Settings saved, but the API key could not be stored: {e}"),
+                self.status = Some(match (secret_result, autostart_result) {
+                    (_, Err(e)) => format!("Settings saved, but start-with-Windows failed: {e}"),
+                    (Err(e), _) => format!("Settings saved, but the API key could not be stored: {e}"),
+                    (Ok(()), Ok(())) => {
+                        "Settings saved. Shortcut changes apply after a restart.".into()
+                    }
                 });
             }
             Err(e) => {
@@ -893,6 +902,13 @@ impl SaccadeApp {
                             ui.label("Max height");
                             ui.add(egui::DragValue::new(&mut d.ui.max_height).range(240.0..=2000.0));
                         });
+                        ui.checkbox(
+                            &mut d.ui.start_with_windows,
+                            "Start with Windows (tray only, hidden until a hotkey)",
+                        );
+                        ui.label(
+                            "Adds a per-user Run entry for the executable that is running now — move the .exe first, then save settings.",
+                        );
                     });
 
                     ui.collapsing("Screenshots", |ui| {
