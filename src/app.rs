@@ -241,7 +241,8 @@ fn run_flm_action(backend: config::BackendConfig, restart: bool, tx: &Sender<UiE
                 // Startup phase timing (spawn call + wait until the port accepts
                 // connections). Lets input-latency spikes be aligned with launch.
                 logging::info(&format!(
-                    "FastFlowLM launch timing: spawn_call_ms={:.1} port_ready_ms={:.0} polls={polls}",
+                    "FastFlowLM launch timing: at={} spawn_call_ms={:.1} port_ready_ms={:.0} polls={polls}",
+                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
                     spawn_call_ms,
                     t0.elapsed().as_secs_f64() * 1000.0,
                 ));
