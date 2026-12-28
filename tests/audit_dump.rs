@@ -3,7 +3,7 @@
 //!   cargo test --test audit_dump -- --nocapture
 
 use saccade::chat::{
-    self, ChatMessage, ImageAttachment, estimate_tokens_text, estimate_tools_tokens,
+    self, ChatMessage, ImageAttachment, estimate_schema_tokens, estimate_tokens_text, estimate_tools_tokens,
 };
 use saccade::config::{Config, SearchMode};
 use saccade::tools;
@@ -37,7 +37,7 @@ fn print_breakdown() {
     for s in &specs {
         let name = s["function"]["name"].as_str().unwrap_or("?");
         let t = serde_json::to_string(s).unwrap();
-        println!("   {name:<18} {:>5} chars {:>5} est.tok", t.chars().count(), estimate_tokens_text(&t));
+        println!("   {name:<18} {:>5} chars {:>5} est.tok", t.chars().count(), estimate_schema_tokens(&t));
     }
     let rs = saccade::research::specs();
     let r = serde_json::to_string(&rs).unwrap();
@@ -45,7 +45,7 @@ fn print_breakdown() {
     for s in &rs {
         let name = s["function"]["name"].as_str().unwrap_or("?");
         let t = serde_json::to_string(s).unwrap();
-        println!("   {name:<18} {:>5} chars {:>5} est.tok", t.chars().count(), estimate_tokens_text(&t));
+        println!("   {name:<18} {:>5} chars {:>5} est.tok", t.chars().count(), estimate_schema_tokens(&t));
     }
     let all_chars = serde_json::to_string(&specs).unwrap().chars().count()+r.chars().count();
     println!("-- tools array wrapper overhead (approx): {}", all_chars);

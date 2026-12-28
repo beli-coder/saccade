@@ -147,7 +147,7 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 7;
+pub const CONFIG_VERSION: u32 = 8;
 
 impl Config {
     /// Version 1 -> 2: FastFlowLM auto-start became a real feature. v1 files
@@ -257,6 +257,22 @@ impl Config {
                 // unchanged v5/v6 defaults; nothing to migrate for max_tokens
             }
             self.version = 7;
+        }
+        if self.version < 8 {
+            // Version 7 -> 8: a legacy `reasoning_effort` toggle with no off
+            // value was silently omitted from every request on non-thinking
+            // turns, so FLM used its own default (thinking on). Switch that
+            // exact legacy shape to FLM's verified `think` boolean toggle.
+            // Any other custom toggle is left untouched.
+            if self.backend.reasoning_param.trim() == "reasoning_effort"
+                && self.backend.reasoning_on_value.trim().eq_ignore_ascii_case("low")
+                && self.backend.reasoning_off_value.trim().is_empty()
+            {
+                self.backend.reasoning_param = "think".into();
+                self.backend.reasoning_on_value = "true".into();
+                self.backend.reasoning_off_value = "false".into();
+            }
+            self.version = 8;
         }
     }
 
@@ -906,6 +922,45 @@ mod tests {
         custom.system_prompt = "My own prompt.".into();
         custom.migrate();
         assert_eq!(custom.system_prompt, "My own prompt.");
+    }
+
+    #[test]
+    fn v7_config_switches_legacy_reasoning_effort_to_think_toggle() {
+        let mut cfg = Config::default();
+        cfg.version = 7;
+        cfg.backend.reasoning_param = "reasoning_effort".into();
+        cfg.backend.reasoning_on_value = "low".into();
+        cfg.backend.reasoning_off_value = String::new();
+        cfg.backend.reasoning = false;
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.backend.reasoning_param, "think");
+        assert_eq!(cfg.backend.reasoning_on_value, "true");
+        assert_eq!(cfg.backend.reasoning_off_value, "false");
+        // And the request template now really contains think=false.
+        let b = &cfg.backend;
+        let params = crate::provider::ChatParams {
+            model: b.model.clone(),
+            temperature: if b.reasoning { b.thinking_temperature } else { b.temperature },
+            max_tokens: b.max_tokens,
+            reasoning_param: b.reasoning_param.clone(),
+            reasoning_on_value: b.reasoning_on_value.clone(),
+            reasoning_off_value: b.reasoning_off_value.clone(),
+            reasoning: b.reasoning,
+            tools: false,
+        };
+        let t = crate::fastpath::RequestTemplate::new(&params, "sys", None);
+        assert!(t.body_fields_summary().contains("think=false"));
+
+        // A genuinely custom toggle keeps its values.
+        let mut custom = Config::default();
+        custom.version = 7;
+        custom.backend.reasoning_param = "my_toggle".into();
+        custom.backend.reasoning_on_value = "yes".into();
+        custom.backend.reasoning_off_value = String::new();
+        custom.migrate();
+        assert_eq!(custom.backend.reasoning_param, "my_toggle");
+        assert_eq!(custom.backend.reasoning_on_value, "yes");
     }
 
     #[test]

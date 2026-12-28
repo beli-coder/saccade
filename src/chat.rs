@@ -332,10 +332,20 @@ pub fn build_system_prompt(base: &str, tools_enabled: bool, mode: crate::config:
     prompt
 }
 
+/// Token estimate for compact JSON schema text. Qwen/FLM's BPE tokenizer spends
+/// more tokens on quotes, colons, braces and underscored names than prose:
+/// measured against FLM's reported prompt_tokens for the tool array, the
+/// serialized schema averages ~3.1 characters per token (vs 4 for prose).
+/// Keeps the request estimate and trim budget honest for JSON schemas.
+pub fn estimate_schema_tokens(text: &str) -> u32 {
+    let chars = text.chars().count() as f32;
+    (chars / 3.1).ceil() as u32
+}
+
 /// Token estimate for an OpenAI `tools` array (serialized schema text).
 pub fn estimate_tools_tokens(tools: &[Value]) -> u32 {
     let text = serde_json::to_string(tools).unwrap_or_default();
-    estimate_tokens_text(&text)
+    estimate_schema_tokens(&text)
 }
 
 /// Cap oversized tool results before they go back to the model. Research
@@ -408,7 +418,7 @@ pub fn tool_breakdown(tools: &[Value]) -> Vec<(String, usize, u32)> {
         .map(|t| {
             let name = t["function"]["name"].as_str().unwrap_or("?").to_string();
             let s = serde_json::to_string(t).unwrap_or_default();
-            (name, s.chars().count(), estimate_tokens_text(&s))
+            (name, s.chars().count(), estimate_schema_tokens(&s))
         })
         .collect()
 }
@@ -428,7 +438,7 @@ pub fn estimate_sections(
         e.tools_count = t.len();
         let s = serde_json::to_string(t).unwrap_or_default();
         e.tools_chars = s.chars().count();
-        e.tools_tokens = estimate_tokens_text(&s);
+        e.tools_tokens = estimate_schema_tokens(&s);
     }
     let last_user = messages.iter().rposition(|m| m.role == Role::User);
     for (i, m) in messages.iter().enumerate() {
@@ -858,6 +868,17 @@ mod tests {
         assert_eq!(capped.last().unwrap().content, msgs.last().unwrap().content);
         let hist: Vec<_> = capped.iter().take(capped.len() - 1).collect();
         assert!(estimate_messages_tokens(&hist.iter().map(|m| (*m).clone()).collect::<Vec<_>>()) <= 300);
+    }
+
+    #[test]
+    fn schema_token_estimate_is_tighter_than_prose_ratio() {
+        let tools = crate::tools::specs();
+        let text = serde_json::to_string(&tools).unwrap();
+        let plain = estimate_tokens_text(&text);
+        let schema = estimate_tools_tokens(&tools);
+        assert!(schema > plain, "JSON punctuation must cost more: {schema} vs {plain}");
+        let ratio = schema as f64 / plain as f64;
+        assert!(ratio > 1.2 && ratio < 1.45, "calibrated ratio unexpected: {ratio}");
     }
 
     #[test]

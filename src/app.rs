@@ -191,6 +191,8 @@ fn run_flm_action(backend: config::BackendConfig, restart: bool, tx: &Sender<UiE
     // A running FLM process may still be loading; only launch when none exists.
     let mut child = None;
     let mut launch_offset = 0u64;
+    let mut spawn_call_ms = 0.0f64;
+    let mut spawned_at: Option<Instant> = None;
     if !win::flm_process_running() {
         let launch = match flm::build_launch(&backend) {
             Ok(l) => l,
@@ -208,12 +210,15 @@ fn run_flm_action(backend: config::BackendConfig, restart: bool, tx: &Sender<UiE
         }
         logging::info(&format!("FastFlowLM launch: {}", launch.command_line()));
         launch_offset = flm::log_offset(&log_path);
-        match flm::spawn_flm(&launch, &log_path) {
+        let spawn_t0 = Instant::now();
+        let spawn_result = flm::spawn_flm(&launch, &log_path);
+        spawn_call_ms = spawn_t0.elapsed().as_secs_f64() * 1000.0;
+        match spawn_result {
             Ok(c) => {
                 child = Some(c);
+                spawned_at = Some(Instant::now());
                 let _ = tx.send(UiEvent::Notice(format!(
-                    "Starting FastFlowLM: {}",
-                    launch.command_line()
+                    "Starting FastFlowLM: {}", launch.command_line()
                 )));
             }
             Err(e) => {
@@ -227,9 +232,20 @@ fn run_flm_action(backend: config::BackendConfig, restart: bool, tx: &Sender<UiE
             }
         }
     }
+    let mut polls = 0u32;
     for _ in 0..240 {
         std::thread::sleep(Duration::from_millis(500));
+        polls += 1;
         if flm::backend_listening(&base_url, 300) {
+            if let Some(t0) = spawned_at {
+                // Startup phase timing (spawn call + wait until the port accepts
+                // connections). Lets input-latency spikes be aligned with launch.
+                logging::info(&format!(
+                    "FastFlowLM launch timing: spawn_call_ms={:.1} port_ready_ms={:.0} polls={polls}",
+                    spawn_call_ms,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                ));
+            }
             let _ = tx.send(UiEvent::BackendReady);
             return;
         }
@@ -1554,17 +1570,28 @@ impl SaccadeApp {
                 .collect();
             logging::info(&format!("request tools: {}", parts.join(", ")));
         }
-        let reasoning_sent = if b.reasoning_param.trim().is_empty() {
-            "none".to_string()
-        } else {
-            let val = if b.reasoning { b.reasoning_on_value.trim() } else { b.reasoning_off_value.trim() };
-            if val.is_empty() { format!("{}(omitted)", b.reasoning_param.trim()) } else { format!("{}={}", b.reasoning_param.trim(), val) }
-        };
+        // Log the actual outbound fields from the serialized template, not a
+        // reconstruction from settings, so an omitted toggle is visible.
+        let think_param = b.reasoning_param.trim();
+        let think_val = if b.reasoning { b.reasoning_on_value.trim() } else { b.reasoning_off_value.trim() };
+        let think_sent = !think_param.is_empty() && template.has_reasoning_field(think_param);
         logging::info(&format!(
-            "request sampling: model={} temperature={} max_tokens={} stream=true include_usage=true {} tools={} tool_choice={} response_format=unset top_p=unset top_k=unset min_p=unset penalties=unset history_cap={} context_tokens={} screenshot_max_edge={}",
-            b.model, temperature, b.max_tokens, reasoning_sent,
+            "request sampling: fields=[{}] tools={} think_field={} configured_toggle={} reasoning_on={} response_format=absent top_p=absent top_k=absent min_p=absent penalties=absent history_cap={} context_tokens={} screenshot_max_edge={}",
+            template.body_fields_summary(),
             tool_specs.as_ref().map(|t| t.len()).unwrap_or(0),
-            if tool_specs.as_ref().is_some_and(|t| !t.is_empty()) { "auto" } else { "unset" },
+            if think_sent {
+                format!("{think_param}={think_val}")
+            } else if think_param.is_empty() {
+                "none".to_string()
+            } else {
+                format!("absent({think_param} had no {} value)", if b.reasoning { "on" } else { "off" })
+            },
+            if think_param.is_empty() {
+                "none".to_string()
+            } else {
+                format!("{}/on={}/off={}", think_param, b.reasoning_on_value.trim(), b.reasoning_off_value.trim())
+            },
+            b.reasoning,
             self.config.history.max_tokens, b.context_tokens, self.config.screenshot.max_edge,
         ));
         let body = match template.build_bytes(&trimmed, &live_time) {

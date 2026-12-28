@@ -70,6 +70,29 @@ impl RequestTemplate {
         self.tools.as_ref()
     }
 
+    /// Actual non-message request fields as they will be serialized (model,
+    /// stream, stream_options, temperature, max_tokens, and the configured
+    /// reasoning toggle when its value is non-empty), sorted by key. The
+    /// `tool_choice` value is what `build_payload`/`build_bytes` will add.
+    pub fn body_fields_summary(&self) -> String {
+        let mut keys: Vec<&String> = self.base.keys().collect();
+        keys.sort();
+        let mut parts: Vec<String> = keys
+            .iter()
+            .map(|k| format!("{k}={}", self.base.get(*k).map(|v| v.to_string()).unwrap_or_default()))
+            .collect();
+        parts.push(format!(
+            "tool_choice={}",
+            if self.tools.is_some() { "auto" } else { "unset" }
+        ));
+        parts.join(" ")
+    }
+
+    /// Whether the outbound body carries the named reasoning/thinking field.
+    pub fn has_reasoning_field(&self, param: &str) -> bool {
+        !param.trim().is_empty() && self.base.contains_key(param.trim())
+    }
+
     /// Build the chat-completions payload for one request. The static system
     /// prompt and tool schemas come first and are byte-identical across
     /// requests; the live local date/time is appended to the latest user
@@ -343,6 +366,30 @@ mod tests {
         let mut t = crate::tools::specs();
         t.extend(crate::research::specs());
         t
+    }
+
+    #[test]
+    fn template_reports_actual_thinking_field_presence() {
+        let params = |param: &str, on: &str, off: &str, reasoning: bool| ChatParams {
+            model: "m".into(),
+            temperature: 0.0,
+            max_tokens: 640,
+            reasoning_param: param.into(),
+            reasoning_on_value: on.into(),
+            reasoning_off_value: off.into(),
+            reasoning,
+            tools: false,
+        };
+        let off = RequestTemplate::new(&params("think", "true", "false", false), "sys", None);
+        assert!(off.has_reasoning_field("think"));
+        assert!(off.body_fields_summary().contains("think=false"));
+        assert!(off.body_fields_summary().contains("tool_choice=unset"));
+        let missing = RequestTemplate::new(&params("reasoning_effort", "low", "", false), "sys", None);
+        assert!(!missing.has_reasoning_field("think"));
+        assert!(!missing.body_fields_summary().contains("think="));
+        assert!(!missing.body_fields_summary().contains("reasoning_effort"));
+        let legacy = RequestTemplate::new(&params("reasoning_effort", "low", "none", true), "sys", None);
+        assert!(legacy.body_fields_summary().contains("reasoning_effort=\"low\""));
     }
 
     #[test]
