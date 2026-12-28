@@ -134,22 +134,36 @@ pub fn intercept_return_call(
     }
 }
 
-/// Tool specs sent to the escalated model: only names in `forward_tools`, and
-/// never `escalate_reasoning`.
+/// Routing meta-tools are role-specific protocol controls; they are never
+/// offered to or replayed into a backend as ordinary tools.
+pub fn is_routing_meta_tool(name: &str) -> bool {
+    name == crate::tool_tiers::REQUEST_MORE_TOOLS_TOOL
+        || name == ESCALATE_TOOL_NAME
+        || name == RETURN_TO_PRIMARY_TOOL
+}
+
+/// Tool specs sent to the escalated model: every real (non-routing) tool from
+/// `available` in order, plus `return_to_primary` only when enabled.
+///
+/// With `forward_tools` empty (the default) all real tools are forwarded, so
+/// escalation gets exact parity with the primary `full` tier. A non-empty list
+/// (or `*`) still never lets a routing meta-tool through.
 pub fn forwarded_tools(available: &[Value], cfg: &EscalationConfig) -> Vec<Value> {
+    let allow_all = cfg.forward_tools.iter().all(|t| t.trim().is_empty())
+        || cfg.forward_tools.iter().any(|t| t.trim() == "*");
     let mut out = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for spec in available {
         let Some(name) = spec.pointer("/function/name").and_then(|n| n.as_str()) else {
             continue;
         };
-        if name == ESCALATE_TOOL_NAME || name == RETURN_TO_PRIMARY_TOOL {
+        if is_routing_meta_tool(name) {
             continue;
         }
-        if !cfg.forward_tools.iter().any(|t| t.trim() == name) {
+        if !allow_all && !cfg.forward_tools.iter().any(|t| t.trim() == name) {
             continue;
         }
-        if seen.iter().any(|s: &String| s == name) {
+        if seen.iter().any(|s| s == name) {
             continue;
         }
         seen.push(name.to_string());
@@ -159,6 +173,92 @@ pub fn forwarded_tools(available: &[Value], cfg: &EscalationConfig) -> Vec<Value
         out.push(return_to_primary_spec());
     }
     out
+}
+
+/// Remove routing meta-tool calls from a copy of the history before it is sent
+/// to the escalation backend: the escalated model is not offered
+/// `request_more_tools`, `escalate_reasoning` or `return_to_primary` as history,
+/// and real tool calls, tool results and prior assistant/user turns survive
+/// intact. Returns how many calls were removed.
+pub fn strip_routing_meta_history(messages: &mut Vec<ChatMessage>) -> usize {
+    let mut removed = 0usize;
+    let mut emptied: Vec<usize> = Vec::new();
+    for (i, m) in messages.iter_mut().enumerate() {
+        let meta_only = !m.tool_calls.is_empty()
+            && m.tool_calls.iter().all(|c| is_routing_meta_tool(&c.function.name));
+        if m.tool_calls.iter().any(|c| is_routing_meta_tool(&c.function.name)) {
+            let before = m.tool_calls.len();
+            m.tool_calls.retain(|c| !is_routing_meta_tool(&c.function.name));
+            removed += before - m.tool_calls.len();
+            if meta_only && m.content.trim().is_empty() && m.reasoning.as_deref().unwrap_or("").trim().is_empty() {
+                emptied.push(i);
+            }
+        }
+    }
+    if !emptied.is_empty() {
+        let mut keep = Vec::with_capacity(messages.len());
+        for (i, m) in messages.drain(..).enumerate() {
+            if !emptied.contains(&i) {
+                keep.push(m);
+            }
+        }
+        *messages = keep;
+    }
+    removed
+}
+
+/// Character count of a message payload's content (string or multimodal array).
+fn content_chars(content: &Value) -> usize {
+    match content {
+        Value::String(t) => t.chars().count(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| p.get("text").and_then(|t| t.as_str()).map(|t| t.chars().count()).unwrap_or(0))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Compact structured `saccade.log` line describing exactly what the escalated
+/// request carries: message count, ordered role:char-length summary, tool count
+/// and exact tool names, configured model and reasoning effort. Never includes
+/// prompts, secrets or headers.
+pub fn log_outbound(cfg: &EscalationConfig, pl: &EscalationPayload) -> String {
+    let msgs = pl.payload.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+    let role_parts: Vec<String> = msgs
+        .iter()
+        .map(|m| {
+            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("?");
+            let short = match role {
+                "system" => "sys",
+                "assistant" => "asst",
+                "tool" => "tool",
+                "user" => "user",
+                other => other,
+            };
+            format!("{short}:{}", content_chars(&m["content"]))
+        })
+        .collect();
+    let tool_names: Vec<String> = pl
+        .payload
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "escalation outbound: msg_count={} roles={} tools={} tool_names={} model={} effort={} history_cap={}",
+        msgs.len(),
+        role_parts.join(","),
+        tool_names.len(),
+        if tool_names.is_empty() { "-".to_string() } else { tool_names.join(",") },
+        if cfg.model.trim().is_empty() { "-" } else { cfg.model.trim() },
+        if pl.reasoning_effort.trim().is_empty() { "-" } else { pl.reasoning_effort.trim() },
+        cfg.history_cap,
+    )
 }
 
 /// Remove front-end instructions about escalation from the escalated model's
@@ -295,6 +395,19 @@ pub fn build_payload(
     ) {
         msgs.pop();
     }
+    // Historical reasoning is never serialized; clear it from the working copy
+    // so a long prior reasoning block cannot inflate the token estimate and
+    // cause real turns to be trimmed away under an explicit cap.
+    for m in msgs.iter_mut() {
+        m.reasoning = None;
+    }
+    // Routing meta-tools exist only on the primary front end; never replay
+    // their calls into the escalation history. Real tool calls/results and
+    // prior turns stay untouched.
+    strip_routing_meta_history(&mut msgs);
+    // Full history by default (history_cap = 0): prior conversation and tool
+    // results must reach the escalated model intact, including sticky
+    // follow-ups. A positive cap is an explicit opt-in limit.
     if cfg.history_cap > 0 {
         let current_start = msgs.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
         let current_tokens = estimate_messages_tokens(&msgs[current_start..], vision);
@@ -1206,17 +1319,24 @@ mod tests {
         let sys = v["messages"][0]["content"].as_str().unwrap();
         assert!(sys.contains("You are Saccade."));
         assert!(!sys.to_lowercase().contains("escalate"));
-        // Tools: only forward_tools, never escalate_reasoning.
+        // Tools: every real non-routing tool, plus return_to_primary only.
         let names: Vec<&str> = v["tools"].as_array().unwrap().iter().map(name_of).collect();
-        // 9 forwarded tools + the return_to_primary escape hatch.
-        assert_eq!(names.len(), 10);
-        for want in ["sympy", "math", "calculator", "web_search", "read_webpage", "search_arxiv", "read_arxiv", "search_files", "read_text_file", "return_to_primary"] {
+        let all_tools = full_tools();
+        let real: Vec<&str> = all_tools
+            .iter()
+            .map(name_of)
+            .filter(|n| !is_routing_meta_tool(n))
+            .collect();
+        assert_eq!(names.len(), real.len() + 1, "all real tools + return_to_primary");
+        for want in real {
+            assert!(names.contains(&want), "missing {want}");
+        }
+        for want in ["sympy", "math", "calculator", "web_search", "read_webpage", "search_arxiv", "read_arxiv", "search_files", "read_text_file", "open_url", "type_text", "capture_screen", "search_pubmed", "return_to_primary"] {
             assert!(names.contains(&want), "missing {want}");
         }
         assert!(!names.contains(&"escalate_reasoning"));
-        assert!(!names.contains(&"open_url"));
-        assert!(!names.contains(&"type_text"));
-        assert_eq!(p.tools_sent, 10);
+        assert!(!names.contains(&"request_more_tools"));
+        assert_eq!(p.tools_sent, names.len());
         assert_eq!(p.current_date.as_deref(), Some("2026-12-28"));
     }
 
@@ -1250,8 +1370,9 @@ mod tests {
     }
 
     #[test]
-    fn payload_never_forwards_historical_reasoning_and_caps_history() {
+    fn payload_keeps_full_history_by_default_and_never_forwards_historical_reasoning() {
         let cfg = EscalationConfig::default();
+        assert_eq!(cfg.history_cap, 0, "default sends the full conversation");
         let mut a = ChatMessage::assistant("visible answer");
         a.reasoning = Some("SECRET-REASONING-TEXT".into());
         let mut msgs = vec![ChatMessage::user("old question"), a];
@@ -1264,8 +1385,169 @@ mod tests {
         let body = p.payload.to_string();
         assert!(!body.contains("SECRET-REASONING-TEXT"));
         assert!(body.contains("current question"));
+        assert!(body.contains("old question"), "earlier turns must be forwarded");
         let api = p.payload["messages"].as_array().unwrap();
-        assert!(api.len() < msgs.len() + 1, "history was not trimmed");
+        assert_eq!(api.len(), msgs.len() + 1, "full history + system prompt, nothing sliced");
+
+        // An explicit positive cap is still an opt-in limit.
+        let mut capped = EscalationConfig::default();
+        capped.history_cap = 512;
+        let p2 = build_payload(&capped, "high", 8192, None, &msgs, "sys", None, VisionModel::Qwen35);
+        let api2 = p2.payload["messages"].as_array().unwrap();
+        assert!(api2.len() < msgs.len() + 1, "explicit cap trims older turns");
+        assert_eq!(api2.last().unwrap()["content"], "current question");
+    }
+
+    /// Regression: a sticky escalation follow-up must see the whole prior turn
+    /// (user, assistant tool call, tool result, assistant answer) in order.
+    #[test]
+    fn sticky_followup_forwards_prior_tool_turn_and_all_real_tools() {
+        let cfg = EscalationConfig::default();
+        let call = ToolCall {
+            id: "call_price_1".into(),
+            kind: "function".into(),
+            function: crate::chat::FunctionCall {
+                name: "web_search".into(),
+                arguments: r#"{"query":"widget price"}"#.into(),
+            },
+        };
+        let mut tool_result = ChatMessage::tool("call_price_1", "Result: Widget costs $19.99 at ExampleStore.");
+        let _ = &mut tool_result;
+        let mut assistant_call = ChatMessage::assistant("");
+        assistant_call.tool_calls = vec![call.clone()];
+        let msgs = vec![
+            ChatMessage::user("Find widget prices near me"),
+            assistant_call,
+            tool_result,
+            ChatMessage::assistant("HERE is the full summary of prices..."),
+            ChatMessage::user("what's the lowest price?"),
+        ];
+        let p = build_payload(&cfg, "high", 8192, Some("2026-12-28"), &msgs, "You are Saccade.
+TOOLS ARE ENABLED. escalate_reasoning is available.", Some(&full_tools()), VisionModel::Qwen35);
+        let api = p.payload["messages"].as_array().unwrap();
+        let roles: Vec<&str> = api.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool", "assistant", "user"], "full ordered conversation: {roles:?}");
+        assert_eq!(api[1]["content"], "Find widget prices near me");
+        assert_eq!(api[2]["tool_calls"][0]["function"]["name"], "web_search");
+        assert_eq!(api[2]["tool_calls"][0]["id"], "call_price_1");
+        assert_eq!(api[3]["tool_call_id"], "call_price_1");
+        assert!(api[3]["content"].as_str().unwrap().contains("$19.99"));
+        assert!(api[4]["content"].as_str().unwrap().contains("lowest price?") == false);
+        assert_eq!(api[5]["content"], "what's the lowest price?");
+        // The escalated model sees every real tool (including web_search) but
+        // never the primary routing meta-tools.
+        let tools: Vec<&str> = p.payload["tools"].as_array().unwrap().iter().map(name_of).collect();
+        for want in ["web_search", "read_webpage", "open_url", "capture_screen", "search_pubmed", "sympy"] {
+            assert!(tools.contains(&want), "missing real tool {want}");
+        }
+        assert!(!tools.contains(&"request_more_tools"));
+        assert!(!tools.contains(&"escalate_reasoning"));
+    }
+
+    #[test]
+    fn escalation_tool_set_equals_primary_full_real_tools() {
+        use crate::config::{RoutingConfig, TierTools};
+        use crate::tool_tiers::ToolTiers;
+        let all = full_tools();
+        let routing = RoutingConfig::default();
+        assert_eq!(routing.tool_tiers.full, TierTools::All);
+        let tiers = ToolTiers::build(&routing, &all, true, true);
+        let primary_full: Vec<String> = tiers
+            .specs_for_turn(crate::decision::ToolTier::Full, false)
+            .iter()
+            .map(|s| name_of(s).to_string())
+            .filter(|n| !is_routing_meta_tool(n))
+            .collect();
+        let cfg = EscalationConfig::default();
+        let escalation: Vec<String> = forwarded_tools(&all, &cfg)
+            .iter()
+            .map(|s| name_of(s).to_string())
+            .filter(|n| !is_routing_meta_tool(n) && n != RETURN_TO_PRIMARY_TOOL)
+            .collect();
+        assert!(!primary_full.is_empty());
+        assert_eq!(escalation.len(), primary_full.len());
+        for name in &primary_full {
+            assert!(escalation.contains(name), "escalation missing real primary tool {name}");
+        }
+        for name in &escalation {
+            assert!(primary_full.contains(name), "escalation has a tool primary full lacks: {name}");
+        }
+        // No routing meta-tools leak into escalation, and return_to_primary is
+        // appended only when enabled.
+        assert!(!escalation.iter().any(|n| is_routing_meta_tool(n)));
+        let full = forwarded_tools(&all, &cfg).iter().map(|s| name_of(s).to_string()).collect::<Vec<_>>();
+        assert!(full.contains(&RETURN_TO_PRIMARY_TOOL.to_string()));
+        let mut off = cfg.clone();
+        off.supports_return_to_primary_tool = false;
+        let without: Vec<String> = forwarded_tools(&all, &off).iter().map(|s| name_of(s).to_string()).collect();
+        assert!(!without.contains(&RETURN_TO_PRIMARY_TOOL.to_string()));
+        assert_eq!(without.len(), full.len() - 1);
+        // Exact parity also holds in a built payload.
+        let p = build_payload(&cfg, "high", 8192, None, &[ChatMessage::user("q")], "sys", Some(&all), VisionModel::Qwen35);
+        assert_eq!(p.tools_sent, full.len());
+    }
+
+    #[test]
+    fn outbound_summary_lists_roles_chars_tools_model_and_effort() {
+        let mut cfg = EscalationConfig::default();
+        cfg.model = "mock-target".into();
+        let msgs = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("hello there"),
+            ChatMessage::tool("call_x", "tool output text"),
+            ChatMessage::user("next?"),
+        ];
+        let p = build_payload(&cfg, "high", 8192, None, &msgs, "SYS", Some(&full_tools()), VisionModel::Qwen35);
+        let line = log_outbound(&cfg, &p);
+        assert!(line.starts_with("escalation outbound: msg_count="), "{line}");
+        assert!(line.contains("roles=sys:3,user:2,asst:11,tool:16,user:5"), "{line}");
+        assert!(line.contains("tools=24"), "{line}");
+        assert!(line.contains("web_search"), "{line}");
+        assert!(line.contains("model=mock-target"), "{line}");
+        assert!(line.contains("effort=high"), "{line}");
+        // No prompt bodies in the log line.
+        assert!(!line.contains("hello there"));
+        assert!(!line.contains("tool output text"));
+    }
+
+    #[test]
+    fn routing_meta_history_is_stripped_without_touching_real_turns() {
+        let mut meta_call = ChatMessage::assistant("");
+        meta_call.tool_calls = vec![ToolCall {
+            id: "m1".into(),
+            kind: "function".into(),
+            function: crate::chat::FunctionCall { name: "request_more_tools".into(), arguments: r#"{"tier":"full"}"#.into() },
+        }];
+        let mut mixed = ChatMessage::assistant("working");
+        mixed.tool_calls = vec![
+            ToolCall {
+                id: "m2".into(),
+                kind: "function".into(),
+                function: crate::chat::FunctionCall { name: "escalate_reasoning".into(), arguments: r#"{"reason":"unsure"}"#.into() },
+            },
+            ToolCall {
+                id: "c2".into(),
+                kind: "function".into(),
+                function: crate::chat::FunctionCall { name: "calculator".into(), arguments: r#"{"expression":"1+1"}"#.into() },
+            },
+        ];
+        let mut msgs = vec![
+            ChatMessage::user("u1"),
+            meta_call,
+            ChatMessage::assistant("kept answer"),
+            mixed,
+            ChatMessage::tool("c2", "2"),
+            ChatMessage::user("u2"),
+        ];
+        let removed = strip_routing_meta_history(&mut msgs);
+        assert_eq!(removed, 2);
+        let roles: Vec<Role> = msgs.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, vec![Role::User, Role::Assistant, Role::Assistant, Role::Tool, Role::User]);
+        assert_eq!(msgs[1].content, "kept answer");
+        assert_eq!(msgs[2].content, "working");
+        assert_eq!(msgs[2].tool_calls.len(), 1);
+        assert_eq!(msgs[2].tool_calls[0].function.name, "calculator");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("c2"));
     }
 
     #[test]

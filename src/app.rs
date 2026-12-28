@@ -2395,6 +2395,7 @@ impl SaccadeApp {
         );
         let host = escalation::host_of(&cfg.base_url);
         let images_sent = escalation::count_image_parts(&pl.payload);
+        logging::info(&escalation::log_outbound(&cfg, &pl));
         logging::info(&escalation::log_target(
             &host,
             &cfg.model,
@@ -3471,10 +3472,10 @@ impl SaccadeApp {
                                     ui.add(egui::DragValue::new(&mut d.backends.escalation.retry_max_tokens).range(256..=131072));
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("History cap (tokens)");
+                                    ui.label("History cap (tokens; 0 = full history)");
                                     ui.add(egui::DragValue::new(&mut d.backends.escalation.history_cap).range(0..=32768));
                                 });
-                                ui.label("Forwarded tools (comma-separated)");
+                                ui.label("Forwarded tools allow-list (comma-separated; empty or * = every real non-routing tool)");
                                 let mut forwarded = d.backends.escalation.forward_tools.join(", ");
                                 if ui.text_edit_singleline(&mut forwarded).changed() {
                                     d.backends.escalation.forward_tools = forwarded

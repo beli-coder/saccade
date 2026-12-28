@@ -179,7 +179,14 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 12;
+pub const CONFIG_VERSION: u32 = 13;
+
+/// The 9-name `forward_tools` default shipped through config v12. It omitted
+/// several real primary tools, so v13 clears it to "all non-routing tools".
+pub const LEGACY_DEFAULT_FORWARD_TOOLS: [&str; 9] = [
+    "sympy", "math", "calculator", "web_search", "read_webpage", "search_arxiv", "read_arxiv",
+    "search_files", "read_text_file",
+];
 
 impl Config {
     /// Version 1 -> 2: FastFlowLM auto-start became a real feature. v1 files
@@ -344,6 +351,23 @@ impl Config {
             // Version 10 -> 11: added the escalation role. Older files have no
             // escalation section; defaults fill it.
             self.version = 11;
+        }
+        if self.version < 13 {
+            // Version 12 -> 13: the escalation role now always receives the full
+            // conversation and every real (non-routing) tool the primary `full`
+            // tier exposes. A config still on the old shipped defaults is
+            // upgraded: `history_cap = 4096` (which dropped prior turns once
+            // the chat grew) becomes `0` = full history, and the old
+            // 9-name `forward_tools` allow-list (which silently omitted the
+            // remaining real tools) becomes an empty list = all tools. Any
+            // other explicit value survives untouched.
+            if self.backends.escalation.history_cap == 4096 {
+                self.backends.escalation.history_cap = 0;
+            }
+            if self.backends.escalation.forward_tools == LEGACY_DEFAULT_FORWARD_TOOLS {
+                self.backends.escalation.forward_tools.clear();
+            }
+            self.version = 13;
         }
         if self.version < 12 {
             // Version 11 -> 12: backend roles (`backends.primary`,
@@ -802,20 +826,12 @@ impl Default for EscalationConfig {
             temperature: 1.0,
             top_p: 0.95,
             top_k: 64,
-            history_cap: 4096,
+            history_cap: 0,
             pin_session_date: true,
             sticky_after_escalation: true,
-            forward_tools: vec![
-                "sympy".into(),
-                "math".into(),
-                "calculator".into(),
-                "web_search".into(),
-                "read_webpage".into(),
-                "search_arxiv".into(),
-                "read_arxiv".into(),
-                "search_files".into(),
-                "read_text_file".into(),
-            ],
+            // Empty = forward every real (non-routing) tool exposed to the
+            // primary `full` tier.
+            forward_tools: Vec::new(),
             extra_headers: BTreeMap::new(),
         }
     }
@@ -1657,6 +1673,28 @@ mod tests {
     }
 
     #[test]
+    fn v12_defaults_migrate_to_full_history_and_all_real_tools() {
+        // A saved v12 file still carries the old shipped defaults.
+        let mut cfg = Config::default();
+        cfg.version = 12;
+        cfg.backends.escalation.history_cap = 4096;
+        cfg.backends.escalation.forward_tools = LEGACY_DEFAULT_FORWARD_TOOLS.iter().map(|s| s.to_string()).collect();
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.backends.escalation.history_cap, 0, "old default cap becomes full history");
+        assert!(cfg.backends.escalation.forward_tools.is_empty(), "old default allow-list becomes all tools");
+
+        // Explicit non-default values survive untouched.
+        let mut custom = Config::default();
+        custom.version = 12;
+        custom.backends.escalation.history_cap = 8000;
+        custom.backends.escalation.forward_tools = vec!["calculator".into(), "web_search".into()];
+        custom.migrate();
+        assert_eq!(custom.backends.escalation.history_cap, 8000);
+        assert_eq!(custom.backends.escalation.forward_tools, vec!["calculator".to_string(), "web_search".to_string()]);
+    }
+
+    #[test]
     fn v1_config_gets_flm_autostart_defaults() {
         let mut cfg = Config::default();
         cfg.version = 1;
@@ -1968,7 +2006,8 @@ mod tests {
         assert_eq!(e.temperature, 1.0);
         assert_eq!(e.top_p, 0.95);
         assert_eq!(e.top_k, 64);
-        assert_eq!(e.history_cap, 4096);
+        assert_eq!(e.history_cap, 0);
+        assert!(e.forward_tools.is_empty(), "default forwards every real tool");
         assert!(e.sticky_after_escalation);
         assert!(!e.reasoning_effort_in_template_kwargs);
         assert!(e.extra_headers.is_empty());
