@@ -73,7 +73,7 @@ Global shortcuts (configurable in Settings, applied after a restart):
 
 **Fresh chat after a pause:** if you don't return to Saccade for 5 minutes (or leave it idle that long after an answer), the next chat starts a new conversation — the window opens blank and the previous chat stays in History. The threshold is `ui.new_chat_after_minutes` in Settings → Appearance (default 5, 0 = never). Sending a new message after a long idle gap also starts fresh, keeping what you just typed or attached.
 
-Inside the window: **Enter sends** the message immediately (Shift+Enter adds a newline), **Escape** hides the window and returns focus, the tray menu has Show / Settings / Quit. The header buttons (New, History, Settings, Hide) are painted vector icons, so they do not depend on any symbol font being installed. Next to the research mode there is a **model selector** filled from the backend's `/models` endpoint (with a Refresh entry); picking a model saves it to the config.
+Inside the window: **Enter sends** the message immediately (Shift+Enter adds a newline), **Escape** hides the window and returns focus, the tray menu has Show / Settings / Quit. The header buttons (New, History, Settings, Hide) are painted vector icons, so they do not depend on any symbol font being installed. They sit on their own top row next to the title; the second row holds the research mode, the **model selector** filled from the backend's `/models` endpoint (with a Refresh entry), and the TPS marker. Selector widths are measured from the available space, the model name is ellipsized to fit its box, and the TPS marker is dropped on very narrow windows, so nothing overlaps or clips down to the 320 px minimum width. Picking a model saves it to the config.
 
 ## What it does
 

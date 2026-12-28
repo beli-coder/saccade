@@ -21,6 +21,7 @@ use crate::logging;
 use crate::platform::{Capture, HotkeyKind, PlatformEvent};
 use crate::platform::win;
 use crate::fastpath::{RequestTemplate, ToolTimings};
+use crate::header::{HeaderSelection, header_selector_row};
 use crate::provider::{ChatParams, Provider, ProviderEvent};
 use crate::secrets;
 use crate::store::ConversationStore;
@@ -2682,79 +2683,15 @@ impl eframe::App for SaccadeApp {
             self.attach_file_path(&p);
         }
 
-        let mut picked_model: Option<String> = None;
-        let mut refresh_list = false;
         let mut flm_clicked = false;
+        let mut header_selection = HeaderSelection::default();
         egui::Panel::top("header").show(root_ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            // Row 1: title and window controls. Keeping these on their own row
+            // leaves the selectors below enough width at the default 620 px
+            // window (and down to the 320 px minimum) without overlapping.
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Saccade").strong());
-                let mut mode = self.config.research.mode;
-                egui::ComboBox::from_id_salt("quick-mode")
-                    .width(92.0)
-                    .selected_text(mode.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut mode, config::SearchMode::Offline, "Offline");
-                        ui.selectable_value(&mut mode, config::SearchMode::Automatic, "Automatic");
-                        ui.selectable_value(&mut mode, config::SearchMode::Research, "Research");
-                    });
-                if mode != self.config.research.mode {
-                    self.config.research.mode = mode;
-                    if let Err(e) = self.config.save(&self.config_path) {
-                        self.error = Some(format!("mode not saved: {e}"));
-                    }
-                }
-                // Model selector: live list from the backend's /models, with the
-                // configured model always shown as the current selection.
-                let current_model = self.config.backend.model.clone();
-                let shown = if current_model.chars().count() > 22 {
-                    format!("{}…", current_model.chars().take(21).collect::<String>())
-                } else {
-                    current_model.clone()
-                };
-                egui::ComboBox::from_id_salt("header-model")
-                    .width(158.0)
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        if self.models.is_empty() {
-                            let msg = if self.models_loading {
-                                "Loading models…"
-                            } else {
-                                "No model list from the backend"
-                            };
-                            ui.label(RichText::new(msg).weak());
-                            ui.label(RichText::new(&current_model).small().weak());
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(260.0)
-                                .show(ui, |ui| {
-                                    for m in &self.models {
-                                        if ui
-                                            .selectable_label(m == &current_model, m.as_str())
-                                            .clicked()
-                                        {
-                                            picked_model = Some(m.clone());
-                                        }
-                                    }
-                                    if !self.models.iter().any(|m| m == &current_model) {
-                                        let _ = ui.selectable_label(true, current_model.as_str());
-                                    }
-                                });
-                        }
-                        if let Some(e) = &self.models_error {
-                            ui.label(RichText::new(e).small().color(Color32::from_rgb(240, 120, 100)));
-                        }
-                        ui.separator();
-                        if ui.button("Refresh list").clicked() {
-                            refresh_list = true;
-                        }
-                    });
-                if let Some(text) = self.tps_marker_text() {
-                    ui.label(RichText::new(text).small().weak()).on_hover_text(if self.busy {
-                        "Live estimate from the answer text so far (~4 characters per token); the backend-reported speed appears when it finishes"
-                    } else {
-                        "Decode speed reported by FastFlowLM for the last response"
-                    });
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if header_button(ui, HeaderIcon::Close, None, "Hide (Esc)") {
                         self.dismiss(ctx);
@@ -2783,6 +2720,21 @@ impl eframe::App for SaccadeApp {
                     }
                 });
             });
+            // Row 2: search mode, model selector, and live decode speed. Widths
+            // are measured against the actual remaining space: the model name
+            // is ellipsized to fit its combo, and the speed marker is only shown
+            // when it leaves enough room for the model selector.
+            let (selection, _row_layout) = header_selector_row(
+                ui,
+                self.config.research.mode,
+                &self.config.backend.model,
+                &self.models,
+                self.models_loading,
+                self.models_error.as_deref(),
+                self.tps_marker_text().as_deref(),
+                self.busy,
+            );
+            header_selection = selection;
             if let Some(err) = self.error.clone() {
                 ui.label(RichText::new(err).color(Color32::from_rgb(240, 120, 100)));
             }
@@ -2790,17 +2742,17 @@ impl eframe::App for SaccadeApp {
                 ui.label(RichText::new(st).small().weak());
             }
         });
-        if refresh_list {
+        if let Some(mode) = header_selection.mode {
+            self.config.research.mode = mode;
+            if let Err(e) = self.config.save(&self.config_path) {
+                self.error = Some(format!("mode not saved: {e}"));
+            }
+        }
+        if header_selection.refresh_list {
             self.models_error = None;
             self.refresh_models(ctx);
         }
-        if flm_clicked {
-            // Restart handles both cases: a running FLM is stopped first; if
-            // nothing runs, it simply starts the backend.
-            let backend = self.config.backend.clone();
-            self.manual_flm_action(backend, true, ctx);
-        }
-        if let Some(m) = picked_model {
+        if let Some(m) = header_selection.model {
             if m != self.config.backend.model {
                 self.config.backend.model = m.clone();
                 self.status = Some(format!("Model: {m}"));
@@ -2809,7 +2761,12 @@ impl eframe::App for SaccadeApp {
                 }
             }
         }
-
+        if flm_clicked {
+            // Restart handles both cases: a running FLM is stopped first; if
+            // nothing runs, it simply starts the backend.
+            let backend = self.config.backend.clone();
+            self.manual_flm_action(backend, true, ctx);
+        }
         egui::Panel::bottom("composer").show(root_ui, |ui| {
             // Attachment chips (indicator before anything is sent).
             if !self.attachments.is_empty() {
@@ -3073,3 +3030,4 @@ fn header_button(
     paint_icon(painter, icon_rect, icon, fg, fill);
     resp.clicked()
 }
+

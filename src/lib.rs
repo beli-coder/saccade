@@ -13,6 +13,7 @@ pub mod chat;
 pub mod citations;
 pub mod config;
 pub mod fastpath;
+pub mod header;
 pub mod flm;
 pub mod latex;
 pub mod logging;
