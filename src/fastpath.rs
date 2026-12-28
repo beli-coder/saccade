@@ -1,0 +1,869 @@
+//! Fast tool-call path: cached static request prefix, live local time
+//! injection, turnaround instrumentation, and recovery of tool calls that the
+//! model wrote as plain-text JSON.
+//!
+//! Measured turnaround (see `ToolTimings`) runs from "tool-call stream chunk
+//! finished" to "next POST /v1/chat/completions written to FLM":
+//! parse/validate -> execute -> rebuild & serialize payload -> HTTP send.
+//! FLM prefill/decode and (for web tools) network waiting are separate.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Map, Value, json};
+
+use crate::chat::{ChatMessage, FunctionCall, ToolCall, inject_live_time, messages_to_api};
+use crate::provider::{ChatParams, Provider};
+
+/// Immutable, reusable request skeleton: the static system prompt and tool
+/// schemas are serialized once and kept in memory, so a follow-up request only
+/// supplies the conversation and the live timestamp.
+#[derive(Clone, Debug)]
+pub struct RequestTemplate {
+    system_prompt: String,
+    tools: Option<Value>,
+    base: Map<String, Value>,
+}
+
+impl RequestTemplate {
+    pub fn new(params: &ChatParams, system_prompt: &str, tools: Option<&[Value]>) -> Self {
+        let mut base = Map::new();
+        base.insert("model".into(), json!(params.model));
+        base.insert("stream".into(), json!(true));
+        base.insert("stream_options".into(), json!({"include_usage": true}));
+        base.insert("temperature".into(), json!(params.temperature));
+        base.insert("max_tokens".into(), json!(params.max_tokens));
+        if !params.reasoning_param.trim().is_empty() {
+            let val = if params.reasoning {
+                params.reasoning_on_value.trim()
+            } else {
+                params.reasoning_off_value.trim()
+            };
+            if !val.is_empty() {
+                let v = match val.parse::<f64>() {
+                    Ok(n) if n.fract() == 0.0 => json!(n as i64),
+                    Ok(n) => json!(n),
+                    Err(_) if val.eq_ignore_ascii_case("true") => json!(true),
+                    Err(_) if val.eq_ignore_ascii_case("false") => json!(false),
+                    Err(_) => json!(val),
+                };
+                base.insert(params.reasoning_param.trim().to_string(), v);
+            }
+        }
+        let tools_val = if params.tools {
+            tools.filter(|t| !t.is_empty()).map(|t| Value::Array(t.to_vec()))
+        } else {
+            None
+        };
+        Self {
+            system_prompt: system_prompt.trim_end().to_string(),
+            tools: tools_val,
+            base,
+        }
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    pub fn tools(&self) -> Option<&Value> {
+        self.tools.as_ref()
+    }
+
+    /// Build the chat-completions payload for one request. The static system
+    /// prompt and tool schemas come first and are byte-identical across
+    /// requests; the live local date/time is appended to the latest user
+    /// message (after the static prefix), refreshed by the caller every time.
+    pub fn build_payload(&self, messages: &[ChatMessage], time_line: &str) -> Value {
+        let mut api = messages_to_api("", messages);
+        if !self.system_prompt.trim().is_empty() {
+            api.insert(0, json!({"role": "system", "content": self.system_prompt}));
+        }
+        inject_live_time(&mut api, time_line);
+        let mut payload = Value::Object(self.base.clone());
+        payload["messages"] = Value::Array(api);
+        if let Some(tools) = &self.tools {
+            payload["tools"] = tools.clone();
+            payload["tool_choice"] = json!("auto");
+        }
+        payload
+    }
+
+    /// Serialize the request body once, ready to POST.
+    pub fn build_bytes(&self, messages: &[ChatMessage], time_line: &str) -> Result<Vec<u8>, String> {
+        let payload = self.build_payload(messages, time_line);
+        serde_json::to_vec(&payload).map_err(|e| format!("serialize request: {e}"))
+    }
+}
+
+/// Per-tool-call turnaround instrumentation. Everything is milliseconds.
+/// `harness_ms = total_turnaround_ms - external_wait_ms`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ToolTimings {
+    pub parse_dispatch_ms: f64,
+    pub exec_ms: f64,
+    pub external_wait_ms: f64,
+    pub rebuild_serialize_ms: f64,
+    pub http_send_ms: f64,
+    pub total_turnaround_ms: f64,
+    pub harness_ms: f64,
+}
+
+impl ToolTimings {
+    /// Write one debug/trace line. Call after the POST is on the wire so the
+    /// log write never sits inside the measured budget.
+    pub fn log(&self, tool: &str) {
+        crate::logging::info(&format!(
+            "tool-turnaround tool={tool} parse_dispatch_ms={:.2} exec_ms={:.2} external_wait_ms={:.2} rebuild_serialize_ms={:.2} http_send_ms={:.2} total_turnaround_ms={:.2} harness_ms={:.2}",
+            self.parse_dispatch_ms,
+            self.exec_ms,
+            self.external_wait_ms,
+            self.rebuild_serialize_ms,
+            self.http_send_ms,
+            self.total_turnaround_ms,
+            self.harness_ms
+        ));
+    }
+}
+
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+pub type UrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// One measured tool turn against a real local provider client. Used by the
+/// automated turnaround benchmarks and usable as a library helper.
+pub struct FastPath {
+    pub provider: Arc<Provider>,
+    pub template: RequestTemplate,
+    pub tool_ctx: crate::tools::ToolContext,
+    pub config: crate::config::Config,
+}
+
+impl FastPath {
+    /// Parse/validate args, execute the tool, append its result, rebuild and
+    /// serialize the next payload (with a fresh live timestamp), and POST it.
+    pub async fn execute_tool_and_post(
+        &self,
+        call: &ToolCall,
+        history: &[ChatMessage],
+    ) -> (Result<String, String>, Result<(), String>, ToolTimings) {
+        let t0 = Instant::now();
+        let name = call.function.name.clone();
+        let raw_args = call.function.arguments.clone();
+
+        // 1. parse + dispatch classification
+        let t_parse = Instant::now();
+        let parsed: Result<Value, String> = if raw_args.trim().is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_str::<Value>(&raw_args)
+                .map_err(|e| format!("invalid arguments for {name}: {e}"))
+        };
+        let is_research = crate::research::is_research_tool(&name);
+        let parse_dispatch_ms = ms(t_parse.elapsed());
+
+        // 2. execute (external waits accumulate in research::net separately)
+        let _ = crate::research::net::take_external_wait_us();
+        let t_exec = Instant::now();
+        let result = match parsed {
+            Err(e) => Err(e),
+            Ok(_) => {
+                if is_research {
+                    crate::research::execute(self.config.clone(), &name, &raw_args).await
+                } else if name == "capture_screen" {
+                    Err("capture_screen needs the screen, so the app runs it through the window".into())
+                } else {
+                    crate::tools::execute(&self.tool_ctx, &name, &raw_args)
+                }
+            }
+        };
+        let exec_ms = ms(t_exec.elapsed());
+        let external_wait_ms = crate::research::net::take_external_wait_us() as f64 / 1000.0;
+
+        // 3. rebuild + serialize the next request
+        let t_rebuild = Instant::now();
+        let mut next: Vec<ChatMessage> = history.to_vec();
+        let mut assistant = ChatMessage::assistant("");
+        assistant.tool_calls = vec![call.clone()];
+        next.push(assistant);
+        let content = match &result {
+            Ok(text) => text.clone(),
+            Err(e) => format!("Tool error: {e}"),
+        };
+        next.push(ChatMessage::tool(call.id.clone(), content));
+        let line = crate::chat::local_time_line();
+        let bytes = self.template.build_bytes(&next, &line);
+        let rebuild_serialize_ms = ms(t_rebuild.elapsed());
+
+        // 4. POST the follow-up. The budget ends when the body is handed to the
+        // HTTP stack (the mock answers instantly, so headers follow directly).
+        let send_result = match &bytes {
+            Ok(body) => {
+                let t_send = Instant::now();
+                let sent = Arc::new(std::sync::OnceLock::new());
+                let r = match self
+                    .provider
+                    .post_chat_bytes_timed(body.clone(), sent.clone())
+                    .await
+                {
+                    // Read the tiny mock body so the pooled connection is reused.
+                    Ok(resp) => {
+                        let _ = resp.bytes().await;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                let sent_at = sent.get().copied().unwrap_or_else(Instant::now);
+                (r, ms(sent_at.duration_since(t_send)), sent_at)
+            }
+            Err(e) => (Err(e.clone()), 0.0, Instant::now()),
+        };
+        let (post_result, http_send_ms, end_at) = send_result;
+        let total = ms(end_at.duration_since(t0));
+        let timings = ToolTimings {
+            parse_dispatch_ms,
+            exec_ms,
+            external_wait_ms,
+            rebuild_serialize_ms,
+            http_send_ms,
+            total_turnaround_ms: total,
+            harness_ms: (total - external_wait_ms).max(0.0),
+        };
+        (result, post_result, timings)
+    }
+}
+
+/// Recover a tool call that the model emitted as plain-text JSON instead of a
+/// structured `tool_calls` entry, e.g. `{"query": "park city weather"}`.
+///
+/// Only an exact, whole-message JSON object is accepted, and only when its keys
+/// are parameters of an advertised tool and cover that tool's required keys.
+/// Returns a `ToolCall` (arguments = the object) so the normal path runs.
+pub fn recover_text_tool_call(content: &str, tools: &[Value]) -> Option<ToolCall> {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') || trimmed.len() > 4096 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = v.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+
+    // Shape 1: {"name": "web_search", "arguments": {"query": "..."}}.
+    let mut chosen: Option<(String, String)> = None;
+    if let (Some(name), Some(args)) = (
+        obj.get("name").and_then(|n| n.as_str()),
+        obj.get("arguments"),
+    ) {
+        if let Some(args_obj) = args.as_object() {
+            if spec_accepts(tools, name, args_obj) {
+                chosen = Some((name.to_string(), args.to_string()));
+            }
+        } else if let Some(args_str) = args.as_str() {
+            if let Ok(args_obj) = serde_json::from_str::<Value>(args_str) {
+                if let Some(map) = args_obj.as_object() {
+                    if spec_accepts(tools, name, map) {
+                        chosen = Some((name.to_string(), args_str.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Shape 2: the arguments object alone, e.g. {"query": "..."}.
+    if chosen.is_none() {
+        let mut best: Option<(usize, String)> = None;
+        for spec in tools {
+            let Some(f) = spec.get("function") else { continue };
+            let Some(name) = f.get("name").and_then(|n| n.as_str()) else { continue };
+            if !spec_accepts(tools, name, obj) {
+                continue;
+            }
+            let required = f
+                .get("parameters")
+                .and_then(|p| p.get("required"))
+                .and_then(|r| r.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            // On identical shapes the research tools win: {"query": ...} is how
+            // a model writes a web search, and search_files also takes `query`.
+            let research_bonus = if crate::research::is_research_tool(name) { 5 } else { 0 };
+            let score = required * 10 + obj.len() * 2 + research_bonus;
+            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                best = Some((score, name.to_string()));
+            }
+        }
+        if let Some((_, name)) = best {
+            chosen = Some((name, trimmed.to_string()));
+        }
+    }
+
+    let (name, arguments) = chosen?;
+    Some(ToolCall {
+        id: format!("call_{}", crate::chat::new_id()),
+        kind: "function".into(),
+        function: FunctionCall { name, arguments },
+    })
+}
+
+fn spec_accepts(tools: &[Value], name: &str, args: &serde_json::Map<String, Value>) -> bool {
+    let Some(spec) = tools.iter().find(|s| {
+        s.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            == Some(name)
+    }) else {
+        return false;
+    };
+    let params = spec.get("function").and_then(|f| f.get("parameters"));
+    let required: Vec<&str> = params
+        .and_then(|p| p.get("required"))
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if required.is_empty() || !required.iter().all(|r| args.contains_key(*r)) {
+        return false;
+    }
+    if let Some(props) = params.and_then(|p| p.get("properties")).and_then(|p| p.as_object()) {
+        return args.keys().all(|k| props.contains_key(k));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SearchMode;
+    use crate::tools::ToolContext;
+
+    fn fake_tools() -> Vec<Value> {
+        let mut t = crate::tools::specs();
+        t.extend(crate::research::specs());
+        t
+    }
+
+    #[test]
+    fn template_payload_matches_direct_builder() {
+        let params = ChatParams {
+            model: "m".into(),
+            temperature: 0.2,
+            max_tokens: 640,
+            reasoning_param: "reasoning_effort".into(),
+            reasoning_on_value: "low".into(),
+            reasoning_off_value: String::new(),
+            reasoning: true,
+            tools: true,
+        };
+        let tools = fake_tools();
+        let prompt = crate::chat::build_system_prompt("Base prompt.", true, SearchMode::Automatic);
+        let template = RequestTemplate::new(&params, &prompt, Some(&tools));
+        let msgs = vec![ChatMessage::user("hello"), ChatMessage::assistant("hi"), ChatMessage::user("again")];
+        let payload = template.build_payload(&msgs, "Current date/time: 2026-12-28 00:45 (Monday, UTC+00:00)");
+        // Same shape as provider::build_payload + build_api_messages with time appended.
+        let api = messages_to_api(&prompt, &msgs);
+        let mut direct = crate::provider::build_payload(
+            &params,
+            api,
+            Some(template.tools().unwrap().as_array().unwrap()),
+        );
+        let mut api2 = messages_to_api(&prompt, &msgs);
+        inject_live_time(&mut api2, "Current date/time: 2026-12-28 00:45 (Monday, UTC+00:00)");
+        direct["messages"] = Value::Array(api2);
+        assert_eq!(payload, direct);
+    }
+
+    #[test]
+    fn time_line_format_uses_offset_and_weekday() {
+        use chrono::TimeZone;
+        let utc = chrono::Utc.with_ymd_and_hms(2026, 12, 28, 0, 45, 0).unwrap();
+        assert_eq!(
+            crate::chat::live_time_line(&utc),
+            "Current date/time: 2026-12-28 00:45 (Monday, UTC+00:00)"
+        );
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let d = ist.with_ymd_and_hms(2026, 12, 28, 6, 15, 0).unwrap();
+        assert_eq!(
+            crate::chat::live_time_line(&d),
+            "Current date/time: 2026-12-28 06:15 (Monday, UTC+05:30)"
+        );
+        let est = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let d = est.with_ymd_and_hms(2026, 12, 27, 19, 45, 0).unwrap();
+        assert_eq!(
+            crate::chat::live_time_line(&d),
+            "Current date/time: 2026-12-27 19:45 (Sunday, UTC-05:00)"
+        );
+    }
+
+    #[test]
+    fn every_path_gets_live_time_and_static_prefix_stays_identical() {
+        let params = ChatParams {
+            model: "m".into(),
+            temperature: 0.2,
+            max_tokens: 640,
+            reasoning_param: String::new(),
+            reasoning_on_value: String::new(),
+            reasoning_off_value: String::new(),
+            reasoning: false,
+            tools: true,
+        };
+        let tools = fake_tools();
+        let prompt = crate::chat::build_system_prompt("Base prompt.", true, SearchMode::Research);
+        let template = RequestTemplate::new(&params, &prompt, Some(&tools));
+
+        // Chat path: one user message.
+        let chat_msgs = vec![ChatMessage::user("what is the news today?")];
+        let chat_line = "Current date/time: 2026-12-28 00:45 (Monday, UTC+00:00)";
+        let later_line = "Current date/time: 2026-12-28 00:46 (Monday, UTC+00:00)";
+        let p1 = template.build_payload(&chat_msgs, chat_line);
+        // Retry path: same conversation rebuilt a minute later.
+        let p_retry = template.build_payload(&chat_msgs, later_line);
+        // Screenshot path: user message with an image part.
+        let img = crate::chat::ImageAttachment {
+            mime: "image/jpeg".into(),
+            data_b64: "AAAA".into(),
+            width: 10,
+            height: 10,
+            label: None,
+        };
+        let shot_msgs = vec![ChatMessage::user("what's this error?").with_images(vec![img])];
+        let p_shot = template.build_payload(&shot_msgs, later_line);
+        // Tool follow-up: assistant tool call + tool result after the user message.
+        let mut assistant = ChatMessage::assistant("");
+        assistant.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "calculator".into(), arguments: "{\"expression\":\"2+2\"}".into() },
+        });
+        let follow_msgs = vec![
+            ChatMessage::user("what is 2+2?"),
+            assistant,
+            ChatMessage::tool("c1", "2+2 = 4"),
+        ];
+        let p_follow = template.build_payload(&follow_msgs, later_line);
+
+        let system_text = template.system_prompt().to_string();
+        for (label, p, line) in [
+            ("chat", &p1, chat_line),
+            ("retry", &p_retry, later_line),
+            ("screenshot", &p_shot, later_line),
+            ("follow", &p_follow, later_line),
+        ] {
+            // Static prefix: identical system message text and identical tools.
+            assert_eq!(p["messages"][0]["role"], "system", "{label}");
+            assert_eq!(p["messages"][0]["content"].as_str().unwrap(), system_text, "{label}");
+            assert_eq!(p["tools"], Value::Array(tools.clone()), "{label} prefix tools changed");
+            // Live timestamp present, exact format, on every path.
+            let dump = p["messages"].to_string();
+            assert!(dump.contains(line), "{label}: {dump}");
+        }
+        // Every path has the same static prefix bytes (prefix cache safe).
+        let prefix_len = system_text.len();
+        for p in [&p1, &p_retry, &p_shot, &p_follow] {
+            assert_eq!(p["messages"][0]["content"].as_str().unwrap().len(), prefix_len);
+            assert!(p.get("stream_options").is_some());
+        }
+        // Retry rebuilt later carries the refreshed minute, not the old one.
+        let chat_dump = p1["messages"].to_string();
+        assert!(chat_dump.contains("00:45"));
+        assert!(!chat_dump.contains("00:46"));
+        // Tool follow-up keeps the timestamp on the latest user message (before
+        // the assistant call / tool result), not appended to the tool message.
+        let follow_users: Vec<&Value> = p_follow["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").collect();
+        assert!(follow_users[0]["content"].as_str().unwrap().contains("Current date/time"));
+        let tool_msg = p_follow["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(tool_msg["role"], "tool");
+        assert!(!tool_msg["content"].as_str().unwrap().contains("Current date/time"));
+        // Screenshot message keeps its text+image parts and gains a final text part.
+        let parts = p_shot["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[2]["type"], "text");
+        assert!(parts[2]["text"].as_str().unwrap().starts_with("Current date/time:"));
+        // Stored messages were not mutated by injection.
+        assert_eq!(chat_msgs[0].content, "what is the news today?");
+    }
+
+    #[test]
+    fn recovers_plain_text_json_tool_calls() {
+        let tools = fake_tools();
+        let call = recover_text_tool_call(r#"{"query":"park city weather today"}"#, &tools).unwrap();
+        assert_eq!(call.function.name, "web_search");
+        assert_eq!(call.function.arguments, r#"{"query":"park city weather today"}"#);
+        let wrapped = recover_text_tool_call(r#"{"name":"calculator","arguments":{"expression":"2+2"}}"#, &tools).unwrap();
+        assert_eq!(wrapped.function.name, "calculator");
+        assert_eq!(wrapped.function.arguments, r#"{"expression":"2+2"}"#);
+        // Not JSON, extra keys, unknown tools and partial answers stay text.
+        assert!(recover_text_tool_call("The answer is 42", &tools).is_none());
+        assert!(recover_text_tool_call(r#"{"query":"x","bogus":1}"#, &tools).is_none());
+        assert!(recover_text_tool_call(r#"{"nope":"x"}"#, &tools).is_none());
+        assert!(recover_text_tool_call(r#"{"query":"x"} trailing"#, &tools).is_none());
+        // Without research tools, {"query": ...} falls to the local file search.
+        assert_eq!(
+            recover_text_tool_call(r#"{"query":"x"}"#, &crate::tools::specs()).unwrap().function.name,
+            "search_files"
+        );
+    }
+
+    // ---------------------------------------------------------------- benchmarks
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Minimal keep-alive HTTP/1.1 mock server (FLM or SearXNG). Records accepted
+    /// connections and requests; responds immediately so RTT stays on loopback.
+    struct MockServer {
+        addr: String,
+        connections: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MockServer {
+        fn start(body: &'static str, content_type: &'static str) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (c2, r2, s2) = (connections.clone(), requests.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !s2.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            c2.fetch_add(1, Ordering::Relaxed);
+                            let r3 = r2.clone();
+                            std::thread::spawn(move || handle_http_conn(stream, body, content_type, r3));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { addr, connections, requests, stop }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}/v1", self.addr)
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = std::net::TcpStream::connect(&self.addr);
+        }
+    }
+
+    fn handle_http_conn(
+        mut stream: std::net::TcpStream,
+        body: &'static str,
+        content_type: &'static str,
+        requests: Arc<AtomicUsize>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        stream.set_nodelay(true).ok();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            let mut chunked = false;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                    return;
+                }
+                if h == "\r\n" || h == "\n" {
+                    break;
+                }
+                let lower = h.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                    chunked = true;
+                }
+            }
+            if chunked {
+                // Read chunked request body until the zero-length terminator.
+                loop {
+                    let mut size_line = String::new();
+                    if reader.read_line(&mut size_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+                    let mut chunk = vec![0u8; size];
+                    if size > 0 && reader.read_exact(&mut chunk).is_err() {
+                        return;
+                    }
+                    let mut crlf = String::new();
+                    let _ = reader.read_line(&mut crlf);
+                    if size == 0 {
+                        break;
+                    }
+                }
+            } else {
+                let mut buf = vec![0u8; content_length];
+                if reader.read_exact(&mut buf).is_err() {
+                    return;
+                }
+            }
+            requests.fetch_add(1, Ordering::Relaxed);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+        }
+    }
+
+    fn percentiles(mut samples: Vec<f64>) -> (f64, f64, f64, f64) {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let at = |p: f64| -> f64 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            let idx = ((samples.len() as f64) * p).ceil() as usize;
+            samples[idx.saturating_sub(1).min(samples.len() - 1)]
+        };
+        (at(0.50), at(0.95), at(0.99), *samples.last().unwrap_or(&0.0))
+    }
+
+    const FLM_BODY: &str = r#"{"id":"mock","choices":[]}"#;
+    const SEARX_BODY: &str = r#"{"results":[{"title":"Park City weather","url":"https://weather.example/park-city","content":"Sunny, 31F, 5 mph wind.","engine":"mock"}]}"#;
+
+    fn make_fastpath(flm: &MockServer, config: crate::config::Config, ctx: ToolContext) -> FastPath {
+        let provider = Arc::new(Provider::new(&flm.base_url(), None).unwrap());
+        let params = ChatParams {
+            model: "mock-model".into(),
+            temperature: 0.2,
+            max_tokens: 640,
+            reasoning_param: "reasoning_effort".into(),
+            reasoning_on_value: "low".into(),
+            reasoning_off_value: String::new(),
+            reasoning: false,
+            tools: true,
+        };
+        let tools = fake_tools();
+        let prompt = crate::chat::build_system_prompt("You are Saccade.", true, SearchMode::Automatic);
+        let template = RequestTemplate::new(&params, &prompt, Some(&tools));
+        FastPath { provider, template, tool_ctx: ctx, config }
+    }
+
+    fn tool_call(name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: format!("call_{}", crate::chat::new_id()),
+            kind: "function".into(),
+            function: FunctionCall { name: name.into(), arguments: arguments.into() },
+        }
+    }
+
+    fn report(case: &str, samples: &[f64]) -> (f64, f64, f64, f64) {
+        let pct = percentiles(samples.to_vec());
+        println!(
+            "turnaround {case}: n={} p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms",
+            samples.len(), pct.0, pct.1, pct.2, pct.3
+        );
+        pct
+    }
+
+    #[test]
+    fn tool_turnaround_budget_with_mock_server() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let flm = MockServer::start(FLM_BODY, "application/json");
+            let search = MockServer::start(SEARX_BODY, "application/json");
+            let mut rcfg = crate::config::Config::default();
+            rcfg.research.mode = SearchMode::Automatic;
+            rcfg.research.searxng_url = format!("http://{}/", search.addr);
+            rcfg.research.min_interval_ms = 0; // no artificial spacing in the benchmark
+            crate::research::net::clear_response_cache();
+            let mut tctx = ToolContext::new(std::env::temp_dir().join("saccade-fastpath-notes"));
+            tctx.open_url = Some(Arc::new(|url: &str| {
+                if url.starts_with("https://") { Ok(()) } else { Err("not http(s)".into()) }
+            }));
+            let fp = make_fastpath(&flm, rcfg, tctx);
+            // Warm the localhost FLM connection (GET /models) and keep it pooled.
+            fp.provider.warm().await;
+            let history = vec![ChatMessage::user("benchmark question")];
+            let n = 40usize;
+
+            // calculator
+            let exprs = ["2+2", "1/3 + 1/6", "sqrt(-4)", "2^100", "sin(pi/6)", "12.5 * 4 / 2"];
+            let mut totals = Vec::new();
+            for i in 0..n {
+                let call = tool_call("calculator", &format!("{{\"expression\":\"{}\"}}", exprs[i % exprs.len()]));
+                let (res, post, t) = fp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "calculator failed: {res:?}");
+                assert!(post.is_ok(), "mock POST failed: {post:?}");
+                assert!(t.total_turnaround_ms >= 0.0);
+                totals.push(t.total_turnaround_ms);
+            }
+            let (_, p95, _, _) = report("calculator", &totals);
+            assert!(p95 < 20.0, "calculator p95 {p95:.2} ms >= 20 ms");
+
+            // symbolic math (pure Rust)
+            let math_cases = [
+                "{\"operation\":\"differentiate\",\"expression\":\"3*x^2 + 2*x\",\"variable\":\"x\"}",
+                "{\"operation\":\"expand\",\"expression\":\"(x+1)^3\"}",
+                "{\"operation\":\"solve\",\"expression\":\"x^2 - 5*x + 6 = 0\",\"variable\":\"x\"}",
+                "{\"operation\":\"integrate\",\"expression\":\"2*x^2 + 3\",\"variable\":\"x\"}",
+                "{\"operation\":\"substitute\",\"expression\":\"x^2 + 1\",\"variable\":\"x\",\"value\":\"3\"}",
+            ];
+            let mut totals = Vec::new();
+            for i in 0..n {
+                let call = tool_call("math", math_cases[i % math_cases.len()]);
+                let (res, post, t) = fp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "math failed: {res:?}");
+                assert!(post.is_ok());
+                totals.push(t.total_turnaround_ms);
+            }
+            let (_, p95, _, _) = report("math(symbolic)", &totals);
+            assert!(p95 < 20.0, "math p95 {p95:.2} ms >= 20 ms");
+
+            // linalg
+            let mat_cases = [
+                "{\"operation\":\"matrix\",\"matrix_op\":\"det\",\"matrix\":\"[[1,2],[3,4]]\"}",
+                "{\"operation\":\"matrix\",\"matrix_op\":\"inverse\",\"matrix\":\"[[2,1],[1,3]]\"}",
+                "{\"operation\":\"matrix\",\"matrix_op\":\"rref\",\"matrix\":\"[[1,2,3],[2,4,7]]\"}",
+                "{\"operation\":\"matrix\",\"matrix_op\":\"linsolve\",\"matrix\":\"[[2,1],[1,-1]]\",\"matrix_b\":\"[5,1]\"}",
+            ];
+            let mut totals = Vec::new();
+            for i in 0..n {
+                let call = tool_call("math", mat_cases[i % mat_cases.len()]);
+                let (res, post, t) = fp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "linalg failed: {res:?}");
+                assert!(post.is_ok());
+                totals.push(t.total_turnaround_ms);
+            }
+            let (_, p95, _, _) = report("linalg", &totals);
+            assert!(p95 < 20.0, "linalg p95 {p95:.2} ms >= 20 ms");
+
+            // mocked open_url (hook returns immediately, browser not launched)
+            let mut totals = Vec::new();
+            for i in 0..n {
+                let call = tool_call("open_url", &format!("{{\"url\":\"https://example.com/page/{i}\"}}"));
+                let (res, post, t) = fp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "open_url failed: {res:?}");
+                assert!(post.is_ok());
+                totals.push(t.total_turnaround_ms);
+            }
+            let (_, p95, _, _) = report("open_url(mocked)", &totals);
+            assert!(p95 < 20.0, "open_url p95 {p95:.2} ms >= 20 ms");
+
+            // cached web search: first call populates the TTL cache, later calls hit it
+            let query = "{\"query\":\"capital of australia\"}";
+            let call = tool_call("web_search", query);
+            let (res, post, _) = fp.execute_tool_and_post(&call, &history).await;
+            assert!(res.is_ok(), "first web_search failed: {res:?}");
+            assert!(post.is_ok());
+            let hits_after_first = search.requests.load(Ordering::Relaxed);
+            assert!(hits_after_first >= 1, "mock SearXNG was never called");
+            let mut totals = Vec::new();
+            for _ in 0..n {
+                let call = tool_call("web_search", query);
+                let (res, post, t) = fp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "cached web_search failed: {res:?}");
+                assert!(post.is_ok());
+                assert_eq!(t.external_wait_ms, 0.0, "cache hit should not wait on the network");
+                totals.push(t.total_turnaround_ms);
+            }
+            let (_, p95, _, _) = report("web_search(cached)", &totals);
+            assert!(p95 < 20.0, "cached web_search p95 {p95:.2} ms >= 20 ms");
+            assert_eq!(search.requests.load(Ordering::Relaxed), hits_after_first, "cache hit re-fetched the server");
+
+            // uncached live web search: harness_ms excludes the mock RTT (external wait)
+            let mut harness = Vec::new();
+            let mut totals = Vec::new();
+            for i in 0..25 {
+                let call = tool_call("web_search", &format!("{{\"query\":\"fresh query number {i}\"}}"));
+                let (res, post, t) = fp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "live web_search failed: {res:?}");
+                assert!(post.is_ok());
+                harness.push(t.harness_ms);
+                totals.push(t.total_turnaround_ms);
+                // The mock RTT is external wait, not harness overhead.
+                assert!(t.external_wait_ms > 0.0, "expected external wait on an uncached fetch");
+            }
+            let (h50, h95, h99, hmax) = percentiles(harness.clone());
+            let (t50, t95, t99, tmax) = percentiles(totals.clone());
+            println!(
+                "turnaround web_search(uncached): n={} total p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms; harness p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms",
+                harness.len(), t50, t95, t99, tmax, h50, h95, h99, hmax
+            );
+            assert!(h95 < 20.0, "uncached web_search harness p95 {h95:.2} ms >= 20 ms");
+            println!("turnaround web_search(uncached) target<5ms harness p95={h95:.2}ms {}", if h95 < 5.0 { "MET" } else { "not met" });
+
+            // keep-alive: the FLM client must not open one connection per request
+            let flm_conns = flm.connections.load(Ordering::Relaxed);
+            let flm_reqs = flm.requests.load(Ordering::Relaxed);
+            println!("FLM mock: {flm_reqs} requests over {flm_conns} connections");
+            assert!(flm_reqs >= 100);
+            assert!(flm_conns <= 4, "expected pooled keep-alive connections, got {flm_conns} for {flm_reqs} requests");
+
+            // warm sympy worker (only when a SymPy-capable Python is available)
+            let py = std::env::var("SACCADE_TEST_PYTHON").unwrap_or_default();
+            let py = if py.trim().is_empty() {
+                ["python3", "python"]
+                    .iter()
+                    .find(|p| {
+                        std::process::Command::new(p)
+                            .args(["-c", "import sympy"])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    })
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+            } else {
+                py
+            };
+            if py.is_empty() {
+                eprintln!("skipping warm sympy benchmark: no Python with sympy (set SACCADE_TEST_PYTHON)");
+                return;
+            }
+            let mut sctx = ToolContext::new(std::env::temp_dir().join("saccade-fastpath-notes"));
+            sctx.python_path = py;
+            let sfp = make_fastpath(&flm, fp.config.clone(), sctx);
+            // First call spawns the persistent worker (and extracts nothing here): not measured.
+            let first = tool_call("sympy", "{\"operation\":\"differentiate\",\"expression\":\"x**3\",\"variable\":\"x\"}");
+            let (res, post, _) = sfp.execute_tool_and_post(&first, &history).await;
+            assert!(res.is_ok(), "sympy warm-up failed: {res:?}");
+            assert!(post.is_ok());
+            let sym_cases = [
+                "{\"operation\":\"differentiate\",\"expression\":\"x**3 + 2*x\",\"variable\":\"x\"}",
+                "{\"operation\":\"integrate\",\"expression\":\"2*x\",\"variable\":\"x\"}",
+                "{\"operation\":\"integrate\",\"expression\":\"cos(x)\",\"variable\":\"x\",\"lower\":\"0\",\"upper\":\"pi/2\"}",
+                "{\"operation\":\"solve\",\"expression\":\"x**2 - 4 = 0\",\"variable\":\"x\"}",
+                "{\"operation\":\"matrix\",\"matrix\":\"[[1,2],[3,4]]\",\"matrix_op\":\"det\"}",
+                "{\"operation\":\"simplify\",\"expression\":\"sin(x)**2 + cos(x)**2\"}",
+            ];
+            let mut totals = Vec::new();
+            for i in 0..25 {
+                let call = tool_call("sympy", sym_cases[i % sym_cases.len()]);
+                let (res, post, t) = sfp.execute_tool_and_post(&call, &history).await;
+                assert!(res.is_ok(), "warm sympy failed: {res:?}");
+                assert!(post.is_ok());
+                totals.push(t.total_turnaround_ms);
+            }
+            let (p50, p95, _, _) = report("sympy(warm worker)", &totals);
+            println!("turnaround sympy warm p50={p50:.2}ms p95={p95:.2}ms");
+            crate::tools::sympy::shutdown_worker();
+            assert!(p95 < 20.0, "warm sympy p95 {p95:.2} ms >= 20 ms");
+        });
+    }
+}

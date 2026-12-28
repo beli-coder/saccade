@@ -18,7 +18,7 @@
 use crate::config::BackendConfig;
 
 pub const DEFAULT_EXECUTABLE: &str = "flm";
-pub const DEFAULT_ARGUMENTS: &str = "serve {model}";
+pub const DEFAULT_ARGUMENTS: &str = "serve {model} -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 -r 3";
 pub const DEFAULT_FLM_PORT: u16 = 52625;
 
 /// Split an argument template into argv, honouring double quotes.
@@ -264,6 +264,38 @@ pub fn build_launch(backend: &BackendConfig) -> Result<Launch, String> {
     Ok(Launch { exe: program, args, notes })
 }
 
+/// Lowercased executable file name configured for FastFlowLM (e.g. `flm.exe`),
+/// used together with the `flm*` pattern to recognise its running processes
+/// when the user restarts the backend.
+pub fn exe_hint(backend: &BackendConfig) -> String {
+    let tokens = split_args(&backend.executable);
+    let (program, _) = split_program(tokens);
+    let base = program
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if base.is_empty() || base == DEFAULT_EXECUTABLE {
+        "flm.exe".into()
+    } else if base.ends_with(".exe") {
+        base
+    } else {
+        format!("{base}.exe")
+    }
+}
+
+/// Does a process executable name belong to FastFlowLM? `flm.exe`, any
+/// `flm-*` / `flm_*` helper binary, or the configured executable's file name.
+pub fn is_flm_process_name(name: &str, extra: &[String]) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "flm.exe"
+        || n.starts_with("flm-")
+        || n.starts_with("flm_")
+        || extra.iter().any(|e| e.eq_ignore_ascii_case(&n))
+}
+
 /// TCP-level check that something is listening on the backend port.
 pub fn backend_listening(base_url: &str, timeout_ms: u64) -> bool {
     if !crate::config::is_local_endpoint(base_url) {
@@ -316,6 +348,17 @@ pub fn read_launch_error(path: &std::path::Path, from_offset: u64) -> Option<Str
     Some(msg)
 }
 
+/// Environment variables removed from the FLM child environment so an inherited
+/// override cannot silently disable DFlash2 speculation.
+pub const SCRUB_ENV: [&str; 1] = ["FLM_DISABLE_SPECULATION"];
+
+/// Apply the launch environment policy to a prepared FLM command.
+pub fn apply_launch_env(cmd: &mut std::process::Command) {
+    for key in SCRUB_ENV {
+        cmd.env_remove(key);
+    }
+}
+
 #[cfg(windows)]
 mod win_spawn {
     use super::Launch;
@@ -349,6 +392,9 @@ mod win_spawn {
         }
         let log2 = log.try_clone().map_err(|e| format!("could not open log handle: {e}"))?;
         let mut cmd = Command::new(&launch.exe);
+        // Speculation (DFlash2 draft) must stay enabled for the verified-fastest
+        // launch; an inherited FLM_DISABLE_SPECULATION would silently turn it off.
+        super::apply_launch_env(&mut cmd);
         cmd.args(&launch.args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
@@ -388,6 +434,26 @@ mod tests {
     }
 
     #[test]
+    fn launch_env_removes_speculation_override() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "printf %s \"$FLM_DISABLE_SPECULATION\""]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "echo", "%FLM_DISABLE_SPECULATION%"]);
+            c
+        };
+        cmd.env("FLM_DISABLE_SPECULATION", "1");
+        apply_launch_env(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+    }
+
+    #[test]
     fn ports_are_read_from_the_base_url() {
         assert_eq!(port_from_base_url("http://127.0.0.1:52625/v1"), Some(52625));
         assert_eq!(port_from_base_url("http://localhost:8080/v1"), Some(8080));
@@ -399,7 +465,10 @@ mod tests {
     fn default_command_is_flm_serve_model_on_the_default_port() {
         let l = build_launch(&base()).unwrap();
         assert_eq!(l.exe, "flm");
-        assert_eq!(args(&l), vec!["serve", "nemotron-3.5-bolt-e4b-dflash", "--port", "52625"]);
+        assert_eq!(
+            l.command_line(),
+            "flm serve qwen3.5-dflash2:9b -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 -r 3"
+        );
     }
 
     #[test]
@@ -407,6 +476,7 @@ mod tests {
         let mut b = base();
         b.model = "llama3.2:1b".into();
         b.base_url = "http://127.0.0.1:6000/v1".into();
+        b.arguments = "serve {model}".into();
         let l = build_launch(&b).unwrap();
         assert_eq!(l.exe, "flm");
         assert_eq!(args(&l), vec!["serve", "llama3.2:1b", "--port", "6000"]);
@@ -449,7 +519,8 @@ mod tests {
         let mut b = base();
         b.model = "qwen3.5-dflash2:9b".into();
         b.executable = "flm serve qwen3.5-dflash2:9b -c 32768 --port 52625 --pmode performance --prefix-cache-mb 2048 --prefix-slots 2 -r 3".into();
-        // arguments left at the default `serve {model}`
+        // bare template: the pasted command already carries all its own flags
+        b.arguments = "serve {model}".into();
         let l = build_launch(&b).unwrap();
         assert_eq!(l.exe, "flm");
         assert_eq!(
@@ -463,6 +534,7 @@ mod tests {
         let mut b = base();
         b.model = "qwen3.5-dflash2:9b".into();
         b.executable = r#""C:\Program Files\FastFlowLM\flm.exe" -c 32768"#.into();
+        b.arguments = "serve {model}".into();
         let l = build_launch(&b).unwrap();
         assert_eq!(l.exe, r"C:\Program Files\FastFlowLM\flm.exe");
         assert_eq!(args(&l), vec!["serve", "qwen3.5-dflash2:9b", "-c", "32768", "--port", "52625"]);
@@ -472,6 +544,7 @@ mod tests {
     fn unquoted_windows_program_with_spaces_is_kept_whole() {
         let mut b = base();
         b.executable = r"C:\Program Files\FastFlowLM\flm.exe -c 32768".into();
+        b.arguments = "serve {model}".into();
         let l = build_launch(&b).unwrap();
         assert_eq!(l.exe, r"C:\Program Files\FastFlowLM\flm.exe");
         assert_eq!(l.args[0], "serve");
@@ -525,8 +598,9 @@ mod tests {
         assert!(e.contains("--port 6000") && e.contains("52625"), "{e}");
 
         b.base_url = "http://127.0.0.1:6000/v1".into();
+        b.arguments = "serve {model}".into();
         let l = build_launch(&b).unwrap();
-        assert_eq!(args(&l), vec!["serve", "nemotron-3.5-bolt-e4b-dflash", "--port", "6000"]);
+        assert_eq!(args(&l), vec!["serve", "qwen3.5-dflash2:9b", "--port", "6000"]);
     }
 
     #[test]
@@ -580,5 +654,21 @@ mod tests {
         // Port 9 (discard) is almost never listening locally.
         assert!(!backend_listening("http://127.0.0.1:9/v1", 200));
         assert!(!backend_listening("https://example.com/v1", 200));
+    }
+
+    #[test]
+    fn exe_hint_and_process_names_identify_fastflowlm() {
+        let mut b = base();
+        assert_eq!(exe_hint(&b), "flm.exe");
+        b.executable = r#""C:\Program Files\FastFlowLM\FLM.exe" serve {model}"#.into();
+        assert_eq!(exe_hint(&b), "flm.exe");
+        b.executable = r"C:\Tools\my-flm-server".into();
+        assert_eq!(exe_hint(&b), "my-flm-server.exe");
+        assert!(is_flm_process_name("flm.exe", &[]));
+        assert!(is_flm_process_name("FLM-helper.exe", &[]));
+        assert!(is_flm_process_name("flm_worker.exe", &[]));
+        assert!(is_flm_process_name("my-flm-server.exe", &["my-flm-server.exe".into()]));
+        assert!(!is_flm_process_name("notepad.exe", &["my-flm-server.exe".into()]));
+        assert!(!is_flm_process_name("my-flm-server.exe", &[]));
     }
 }

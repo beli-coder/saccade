@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,8 @@ use crate::config::{self, Config, ScreenshotFormat, ThemeMode};
 use crate::logging;
 use crate::platform::{HotkeyKind, PlatformEvent};
 use crate::platform::win;
-use crate::provider::{ChatParams, Provider, ProviderEvent, build_api_messages, build_payload};
+use crate::fastpath::{RequestTemplate, ToolTimings};
+use crate::provider::{ChatParams, Provider, ProviderEvent};
 use crate::secrets;
 use crate::store::ConversationStore;
 use crate::stream::{TextUpdate, apply as apply_text_update};
@@ -48,6 +50,8 @@ enum UiEvent {
     },
     /// FastFlowLM answered on the backend port: refresh the model list.
     BackendReady,
+    /// A manual or automatic FastFlowLM start/restart is running (or finished).
+    BackendBusy(bool),
     /// A newer release was downloaded and is ready to be swapped in.
     UpdateReady { version: String, file: PathBuf },
     /// Status text from a manual update check.
@@ -119,6 +123,136 @@ fn spawn_instance(exe: &std::path::Path, args: &[String]) -> Result<(), String> 
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     cmd.spawn().map(|_| ()).map_err(|e| format!("could not start {}: {e}", exe.display()))
+}
+
+/// One FastFlowLM start (or restart) pass, run on a background thread.
+///
+/// Start: if something already answers on the backend URL, just report ready;
+/// otherwise launch `flm serve <model>` when no FLM process exists and wait up
+/// to 2 minutes for the port. Restart: stop the running FLM process(es) first,
+/// wait for the backend port to be released, then launch again. Every outcome
+/// is reported through `tx` so the UI can show the real FLM error output.
+fn run_flm_action(backend: config::BackendConfig, restart: bool, tx: &Sender<UiEvent>) {
+    let base_url = backend.base_url.clone();
+    let log_path = config::log_dir().join("flm.log");
+
+    if restart {
+        let hint = flm::exe_hint(&backend);
+        let extra = [hint.clone()];
+        let running = win::flm_processes(&extra);
+        for pid in &running {
+            logging::info(&format!("FastFlowLM restart: stopping pid {pid}"));
+            if !win::kill_process(*pid) {
+                logging::warn(&format!("FastFlowLM restart: could not terminate pid {pid}"));
+            }
+        }
+        if !running.is_empty() {
+            let _ = tx.send(UiEvent::Notice(format!(
+                "Stopping FastFlowLM ({} process{})…",
+                running.len(),
+                if running.len() == 1 { "" } else { "es" }
+            )));
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(100));
+                if win::flm_processes(&extra).is_empty() {
+                    break;
+                }
+            }
+            if !win::flm_processes(&extra).is_empty() {
+                let _ = tx.send(UiEvent::BackendError(
+                    "FastFlowLM could not be stopped: the old process is still running. \
+                     Close it manually (Task Manager), then press Restart again."
+                        .into(),
+                ));
+                return;
+            }
+        }
+        // Wait for the stopped server to release its port before launching the
+        // replacement, so the new process does not fail with "port in use".
+        for _ in 0..50 {
+            if !flm::backend_listening(&base_url, 250) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if flm::backend_listening(&base_url, 300) {
+            let _ = tx.send(UiEvent::BackendError(format!(
+                "FastFlowLM was stopped, but something is still listening on the backend URL {base_url}. \
+                 Close the other program using that port or change the backend URL/port in Settings."
+            )));
+            return;
+        }
+    } else if flm::backend_listening(&base_url, 300) {
+        let _ = tx.send(UiEvent::BackendReady);
+        let _ = tx.send(UiEvent::Notice("FastFlowLM is already running.".into()));
+        return;
+    }
+
+    // A running FLM process may still be loading; only launch when none exists.
+    let mut child = None;
+    let mut launch_offset = 0u64;
+    if !win::flm_process_running() {
+        let launch = match flm::build_launch(&backend) {
+            Ok(l) => l,
+            Err(e) => {
+                // Config-level problem: nothing was launched, report the exact
+                // reason (it names the offending token/option).
+                let _ = tx.send(UiEvent::BackendError(format!(
+                    "FastFlowLM was not started: {e}"
+                )));
+                return;
+            }
+        };
+        for note in &launch.notes {
+            logging::info(&format!("FastFlowLM launch normalization: {note}"));
+        }
+        logging::info(&format!("FastFlowLM launch: {}", launch.command_line()));
+        launch_offset = flm::log_offset(&log_path);
+        match flm::spawn_flm(&launch, &log_path) {
+            Ok(c) => {
+                child = Some(c);
+                let _ = tx.send(UiEvent::Notice(format!(
+                    "Starting FastFlowLM: {}",
+                    launch.command_line()
+                )));
+            }
+            Err(e) => {
+                let detail = flm::read_launch_error(&log_path, launch_offset);
+                let msg = match detail {
+                    Some(d) => format!("FastFlowLM could not be started: {e} — {d}"),
+                    None => format!("FastFlowLM could not be started: {e}"),
+                };
+                let _ = tx.send(UiEvent::BackendError(msg));
+                return;
+            }
+        }
+    }
+    for _ in 0..240 {
+        std::thread::sleep(Duration::from_millis(500));
+        if flm::backend_listening(&base_url, 300) {
+            let _ = tx.send(UiEvent::BackendReady);
+            return;
+        }
+        if let Some(c) = child.as_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                let code = status
+                    .code()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let detail = flm::read_launch_error(&log_path, launch_offset)
+                    .unwrap_or_else(|| "no output was written to the log".into());
+                let _ = tx.send(UiEvent::BackendError(format!(
+                    "FastFlowLM exited with code {code} while starting: {detail} (log: {})",
+                    log_path.display()
+                )));
+                return;
+            }
+        }
+    }
+    let _ = tx.send(UiEvent::Notice(format!(
+        "FastFlowLM is still loading after 2 minutes; see {}",
+        log_path.display()
+    )));
 }
 
 /// Another Saccade holds the single-instance mutex. Either this build is newer
@@ -214,6 +348,18 @@ pub fn run(hidden: bool) -> eframe::Result {
     )
 }
 
+/// Turnaround timing for the tool-call turn currently in progress, from the
+/// "tool-call stream chunk finished" instant through the next POST.
+#[derive(Clone, Debug)]
+struct ToolTurnTiming {
+    ready_at: Instant,
+    parse_dispatch_ms: f64,
+    exec_ms: f64,
+    external_wait_ms: f64,
+    async_started: Option<Instant>,
+    tools: Vec<String>,
+}
+
 struct SaccadeApp {
     config: Config,
     config_path: PathBuf,
@@ -262,6 +408,13 @@ struct SaccadeApp {
     first_token_logged: bool,
     /// Re-assert foreground on the frame after the window is shown.
     raise_pending: bool,
+    /// A FastFlowLM start/restart is in progress (disables the backend buttons).
+    backend_busy: bool,
+    /// Cached request skeleton (static system prompt, tool schemas, params);
+    /// rebuilt only when one of those inputs changes.
+    template_cache: Option<(String, RequestTemplate)>,
+    /// Instrumentation for the tool-call turn in progress.
+    tool_turn: Option<ToolTurnTiming>,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -388,10 +541,21 @@ impl SaccadeApp {
             send_started: None,
             first_token_logged: false,
             raise_pending: false,
+            backend_busy: false,
+            template_cache: None,
+            tool_turn: None,
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
         app.start_flm_backend(ctx);
+        if app.config.tools.enabled {
+            // Warm the bundled Python + SymPy extraction in the background so
+            // the first `sympy` tool call does not wait for it.
+            std::thread::spawn(|| match crate::bundled_python::ensure_bundle() {
+                Ok(dir) => logging::info(&format!("bundled Python ready: {}", dir.display())),
+                Err(e) => logging::warn(&format!("bundled Python unavailable: {e}")),
+            });
+        }
         app.refresh_models(ctx);
         app.start_update_check(ctx, false);
         app
@@ -405,85 +569,36 @@ impl SaccadeApp {
         if !self.config.backend.auto_start {
             return;
         }
-        let backend = self.config.backend.clone();
+        self.launch_flm_backend(self.config.backend.clone(), false, ctx);
+    }
+
+    /// Manual Start / Restart (header button and Settings buttons): works
+    /// regardless of `backend.auto_start`, uses `backend` (so unsaved Settings
+    /// edits apply), and a restart stops the running FLM process first.
+    fn manual_flm_action(&mut self, backend: config::BackendConfig, restart: bool, ctx: &egui::Context) {
+        if self.backend_busy {
+            return;
+        }
+        self.backend_busy = true;
+        self.error = None;
+        self.status = Some(if restart {
+            "Restarting FastFlowLM…".into()
+        } else {
+            "Starting FastFlowLM…".into()
+        });
+        self.launch_flm_backend(backend, restart, ctx);
+    }
+
+    /// Run one FastFlowLM start/restart on a background thread. Progress and the
+    /// outcome arrive as UiEvents.
+    fn launch_flm_backend(&self, backend: config::BackendConfig, restart: bool, ctx: &egui::Context) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            if flm::backend_listening(&backend.base_url, 300) {
-                let _ = tx.send(UiEvent::BackendReady);
-                ctx.request_repaint();
-                return;
-            }
-            let log_path = config::log_dir().join("flm.log");
-            let mut child = None;
-            let mut launch_offset = 0u64;
-            if !win::flm_process_running() {
-                let launch = match flm::build_launch(&backend) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        // Config-level problem: nothing was launched, report the
-                        // exact reason (it names the offending token/option).
-                        let _ = tx.send(UiEvent::BackendError(format!(
-                            "FastFlowLM was not started: {e}"
-                        )));
-                        ctx.request_repaint();
-                        return;
-                    }
-                };
-                for note in &launch.notes {
-                    logging::info(&format!("FastFlowLM launch normalization: {note}"));
-                }
-                logging::info(&format!("FastFlowLM autostart: {}", launch.command_line()));
-                launch_offset = flm::log_offset(&log_path);
-                match flm::spawn_flm(&launch, &log_path) {
-                    Ok(c) => {
-                        child = Some(c);
-                        let _ = tx.send(UiEvent::Notice(format!(
-                            "Starting FastFlowLM: {}",
-                            launch.command_line()
-                        )));
-                        ctx.request_repaint();
-                    }
-                    Err(e) => {
-                        let detail = flm::read_launch_error(&log_path, launch_offset);
-                        let msg = match detail {
-                            Some(d) => format!("FastFlowLM could not be started: {e} — {d}"),
-                            None => format!("FastFlowLM could not be started: {e}"),
-                        };
-                        let _ = tx.send(UiEvent::BackendError(msg));
-                        ctx.request_repaint();
-                        return;
-                    }
-                }
-            }
-            for _ in 0..240 {
-                std::thread::sleep(Duration::from_millis(500));
-                if flm::backend_listening(&backend.base_url, 300) {
-                    let _ = tx.send(UiEvent::BackendReady);
-                    ctx.request_repaint();
-                    return;
-                }
-                if let Some(c) = child.as_mut() {
-                    if let Ok(Some(status)) = c.try_wait() {
-                        let code = status
-                            .code()
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| "?".into());
-                        let detail = flm::read_launch_error(&log_path, launch_offset)
-                            .unwrap_or_else(|| "no output was written to the log".into());
-                        let _ = tx.send(UiEvent::BackendError(format!(
-                            "FastFlowLM exited with code {code} while starting: {detail} (log: {})",
-                            log_path.display()
-                        )));
-                        ctx.request_repaint();
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(UiEvent::Notice(format!(
-                "FastFlowLM is still loading after 2 minutes; see {}",
-                log_path.display()
-            )));
+            let _ = tx.send(UiEvent::BackendBusy(true));
+            ctx.request_repaint();
+            run_flm_action(backend, restart, &tx);
+            let _ = tx.send(UiEvent::BackendBusy(false));
             ctx.request_repaint();
         });
     }
@@ -630,11 +745,26 @@ impl SaccadeApp {
                 }
                 UiEvent::ToolDone { id, result } => {
                     self.awaiting_async_tool = None;
+                    let external_ms = crate::research::net::take_external_wait_us() as f64 / 1000.0;
+                    if let Some(tt) = self.tool_turn.as_mut() {
+                        tt.external_wait_ms += external_ms;
+                        if let Some(started) = tt.async_started.take() {
+                            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                            tt.exec_ms += (elapsed - external_ms).max(0.0);
+                        }
+                    }
                     self.finish_tool(id, result, ctx);
                 }
                 UiEvent::BackendReady => {
                     self.models_loading = false;
+                    self.models_error = None;
+                    // The backend may have been restarted on the same URL: rebuild
+                    // the HTTP client so stale pooled connections are not reused.
+                    self.provider = None;
                     self.refresh_models(ctx);
+                }
+                UiEvent::BackendBusy(busy) => {
+                    self.backend_busy = busy;
                 }
                 UiEvent::UpdateReady { version, file } => {
                     self.apply_update(version, file);
@@ -773,11 +903,46 @@ impl SaccadeApp {
             }
             ProviderEvent::Finished {
                 finish_reason,
-                tool_calls,
+                mut tool_calls,
                 prompt_tokens,
                 completion_tokens,
+                usage,
             } => {
+                if let Some(u) = &usage {
+                    // Backend speed metrics from the include_usage chunk, so the
+                    // logs can be compared against direct FLM server speeds.
+                    logging::info(&format!("response usage: {}", u.log_line()));
+                }
                 let idx = self.stream_msg.take();
+                // Some local models write a tool call as plain JSON text instead
+                // of a structured tool_calls entry. Recover an exact, whole-message
+                // JSON object whose keys/required fields match an advertised tool
+                // and run it through the normal tool path.
+                if tool_calls.is_empty() && self.config.tools.enabled {
+                    if let Some(idx) = idx {
+                        let content = self
+                            .conv
+                            .messages
+                            .get(idx)
+                            .map(|m| m.content.clone())
+                            .unwrap_or_default();
+                        if !content.trim().is_empty() {
+                            let mut specs = tools::specs_for(&self.config.tools);
+                            if self.config.research.mode != config::SearchMode::Offline {
+                                specs.extend(crate::research::specs());
+                            }
+                            if let Some(call) =
+                                crate::fastpath::recover_text_tool_call(&content, &specs)
+                            {
+                                if let Some(m) = self.conv.messages.get_mut(idx) {
+                                    m.content.clear();
+                                    m.tool_calls.push(call.clone());
+                                }
+                                tool_calls = vec![call];
+                            }
+                        }
+                    }
+                }
                 if let Some(idx) = idx {
                     if let Some(m) = self.conv.messages.get_mut(idx) {
                         if !tool_calls.is_empty() {
@@ -804,8 +969,18 @@ impl SaccadeApp {
                     self.status = finish_reason.clone();
                 }
                 if tool_calls.is_empty() || !self.config.tools.enabled {
+                    self.finish_tool_turn_without_request();
                     self.finish_turn();
                 } else {
+                    // "Tool-call stream chunk finished": start the turnaround clock.
+                    self.tool_turn = Some(ToolTurnTiming {
+                        ready_at: Instant::now(),
+                        parse_dispatch_ms: 0.0,
+                        exec_ms: 0.0,
+                        external_wait_ms: 0.0,
+                        async_started: None,
+                        tools: Vec::new(),
+                    });
                     self.queued_tools.extend(tool_calls);
                     self.tool_round += 1;
                     self.process_tools(ctx);
@@ -977,9 +1152,12 @@ impl SaccadeApp {
             Err(e) => {
                 self.busy = false;
                 self.error = Some(e);
+                self.template_cache = None;
+                self.tool_turn = None;
                 return;
             }
         };
+        let t_rebuild = Instant::now();
         let b = &self.config.backend;
         let tools_enabled = self.config.tools.enabled;
         let tool_specs: Option<Vec<Value>> = if tools_enabled {
@@ -996,6 +1174,43 @@ impl SaccadeApp {
             tools_enabled,
             self.config.research.mode,
         );
+        // Effective temperature follows the thinking mode (FLM verified
+        // fastest: 0.0 non-thinking, 1.0 thinking).
+        let temperature = if b.reasoning { b.thinking_temperature } else { b.temperature };
+        let params = ChatParams {
+            model: b.model.clone(),
+            temperature,
+            max_tokens: b.max_tokens,
+            reasoning_param: b.reasoning_param.clone(),
+            reasoning_on_value: b.reasoning_on_value.clone(),
+            reasoning_off_value: b.reasoning_off_value.clone(),
+            reasoning: b.reasoning,
+            tools: tools_enabled,
+        };
+        // The static part of the request (system prompt, tool schemas, params)
+        // is serialized into a reusable template; a follow-up request only
+        // swaps in the conversation and the fresh live timestamp.
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{:.4}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}",
+            system_prompt,
+            b.model,
+            temperature,
+            b.max_tokens,
+            b.reasoning_param.trim(),
+            b.reasoning_on_value.trim(),
+            b.reasoning_off_value.trim(),
+            b.reasoning,
+            tools_enabled,
+            self.config.research.mode,
+            self.config.tools.python_path.trim(),
+        );
+        if !matches!(&self.template_cache, Some((k, _)) if *k == key) {
+            self.template_cache = Some((
+                key,
+                RequestTemplate::new(&params, &system_prompt, tool_specs.as_deref()),
+            ));
+        }
+        let template = &self.template_cache.as_ref().expect("template cache").1;
         let (trimmed, dropped) = crate::chat::trim_for_request(
             &self.conv.messages,
             b.context_tokens,
@@ -1011,17 +1226,21 @@ impl SaccadeApp {
                 b.context_tokens
             ));
         }
-        let params = ChatParams {
-            model: b.model.clone(),
-            temperature: b.temperature,
-            max_tokens: b.max_tokens,
-            reasoning_param: b.reasoning_param.clone(),
-            reasoning_on_value: b.reasoning_on_value.clone(),
-            reasoning: b.reasoning,
-            tools: tools_enabled,
+        // Serialize the request here on the UI thread: the static prefix is
+        // reused byte-for-byte and the live local date/time (computed fresh for
+        // every path: chat, screenshot, tool follow-up, retry) is appended
+        // after it, so FLM's prefix cache stays valid.
+        let live_time = crate::chat::local_time_line();
+        let body = match template.build_bytes(&trimmed, &live_time) {
+            Ok(b) => b,
+            Err(e) => {
+                self.busy = false;
+                self.error = Some(format!("could not serialize request: {e}"));
+                self.tool_turn = None;
+                return;
+            }
         };
-        let api_messages = build_api_messages(&system_prompt, &trimmed);
-        let payload = build_payload(&params, api_messages, tool_specs.as_deref());
+        let rebuild_serialize_ms = t_rebuild.elapsed().as_secs_f64() * 1000.0;
 
         // Placeholder for the streaming answer (added after the payload is built so
         // the empty message is never sent to the backend).
@@ -1032,17 +1251,64 @@ impl SaccadeApp {
         self.busy = true;
         self.status = Some("Thinking…".into());
 
+        // Turnaround instrumentation ends the moment the POST body is handed to
+        // the HTTP stack (never at FLM prefill/decode completion).
+        let pending = self.tool_turn.take().map(|t| {
+            let tool = if t.tools.is_empty() {
+                "tool".to_string()
+            } else {
+                t.tools.join("+")
+            };
+            (tool, t)
+        });
+        let send_instant: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
+        let provider2 = provider.clone();
         let handle = self.rt.spawn(async move {
-            provider
-                .stream_chat(&payload, |ev| {
-                    let _ = tx.send(UiEvent::Provider { generation, ev });
-                    // Repaint requests are coalesced by egui into at most one
-                    // frame, so rapid tokens never cause per-token rendering.
+            let sent = send_instant.clone();
+            let post = provider2.post_chat_bytes_timed(body, sent.clone()).await;
+            if let Some((tool, tt)) = pending {
+                let sent_at = sent.get().copied().unwrap_or_else(Instant::now);
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+                let total = ms(sent_at.saturating_duration_since(tt.ready_at));
+                let http_send = (total
+                    - tt.parse_dispatch_ms
+                    - tt.exec_ms
+                    - tt.external_wait_ms
+                    - rebuild_serialize_ms)
+                    .max(0.0);
+                let timings = ToolTimings {
+                    parse_dispatch_ms: tt.parse_dispatch_ms,
+                    exec_ms: tt.exec_ms,
+                    external_wait_ms: tt.external_wait_ms,
+                    rebuild_serialize_ms,
+                    http_send_ms: http_send,
+                    total_turnaround_ms: total,
+                    harness_ms: (total - tt.external_wait_ms).max(0.0),
+                };
+                // Outside the measured budget: log after the POST is on its way.
+                timings.log(&tool);
+            }
+            match post {
+                Ok(resp) => {
+                    provider2
+                        .consume_stream(resp, |ev| {
+                            let _ = tx.send(UiEvent::Provider { generation, ev });
+                            // Repaint requests are coalesced by egui into at most one
+                            // frame, so rapid tokens never cause per-token rendering.
+                            ctx2.request_repaint();
+                        })
+                        .await;
+                }
+                Err(message) => {
+                    let _ = tx.send(UiEvent::Provider {
+                        generation,
+                        ev: ProviderEvent::Error { message },
+                    });
                     ctx2.request_repaint();
-                })
-                .await;
+                }
+            }
         });
         self.stream_abort = Some(handle.abort_handle());
         if let Some(t0) = self.send_started {
@@ -1051,6 +1317,11 @@ impl SaccadeApp {
                 t0.elapsed().as_millis()
             ));
         }
+    }
+
+    /// A finished turn with no tool calls to follow up: drop any stale timing.
+    fn finish_tool_turn_without_request(&mut self) {
+        self.tool_turn = None;
     }
 
     fn cancel_stream(&mut self, ctx: &egui::Context) {
@@ -1121,6 +1392,15 @@ impl SaccadeApp {
     fn run_tool(&mut self, call: ToolCall, ctx: &egui::Context) {
         let name = call.function.name.clone();
         let args = call.function.arguments.clone();
+        // parse/validate step of the turnaround measurement (argument JSON).
+        if let Some(tt) = self.tool_turn.as_mut() {
+            let t_parse = Instant::now();
+            if !args.trim().is_empty() {
+                let _ = serde_json::from_str::<Value>(&args);
+            }
+            tt.parse_dispatch_ms += t_parse.elapsed().as_secs_f64() * 1000.0;
+            tt.tools.push(name.clone());
+        }
         if crate::research::is_research_tool(&name) {
             self.spawn_research_tool(call, ctx);
             return;
@@ -1129,7 +1409,12 @@ impl SaccadeApp {
             self.start_screen_capture(call, ctx);
             return;
         }
+        let t_exec = Instant::now();
         let result = tools::execute(&self.tool_ctx(), &name, &args);
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        if let Some(tt) = self.tool_turn.as_mut() {
+            tt.exec_ms += exec_ms;
+        }
         self.finish_tool(call.id, result, ctx);
     }
 
@@ -1142,6 +1427,12 @@ impl SaccadeApp {
         let cfg = self.config.clone();
         self.awaiting_async_tool = Some(call);
         self.status = Some(format!("Running {name}…"));
+        // Clear external-wait accounting so the next tool turn measures only
+        // this request's network time.
+        let _ = crate::research::net::take_external_wait_us();
+        if let Some(tt) = self.tool_turn.as_mut() {
+            tt.async_started = Some(Instant::now());
+        }
         self.rt.spawn(async move {
             let result = crate::research::execute(cfg, &name, &args).await;
             let _ = tx.send(UiEvent::ToolDone { id, result });
@@ -1322,6 +1613,9 @@ impl SaccadeApp {
         let mut save_clicked = false;
         let mut cancel_clicked = false;
         let mut check_updates_now = false;
+        let mut start_flm_clicked = false;
+        let mut restart_flm_clicked = false;
+        let backend_busy = self.backend_busy;
         let draft = self.settings_draft.as_mut();
         egui::Window::new("Settings")
             .open(&mut open)
@@ -1345,14 +1639,17 @@ impl SaccadeApp {
                             ui.add(egui::DragValue::new(&mut d.backend.max_tokens).range(1..=32768));
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Temperature");
+                            ui.label("Temperature (non-thinking)");
                             ui.add(egui::DragValue::new(&mut d.backend.temperature).range(0.0..=2.0).speed(0.05));
+                            ui.label("Thinking");
+                            ui.add(egui::DragValue::new(&mut d.backend.thinking_temperature).range(0.0..=2.0).speed(0.05));
                             ui.checkbox(&mut d.backend.reasoning, "Reasoning toggle");
                         });
-                        ui.label("Reasoning parameter / on-value");
+                        ui.label("Thinking parameter / on-value / off-value (empty off-value = send nothing when off)");
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut d.backend.reasoning_param);
                             ui.text_edit_singleline(&mut d.backend.reasoning_on_value);
+                            ui.text_edit_singleline(&mut d.backend.reasoning_off_value);
                         });
                         ui.separator();
                         ui.checkbox(
@@ -1371,12 +1668,32 @@ impl SaccadeApp {
                                 ui.label(RichText::new(format!("Launch problem: {e}")).small().color(Color32::from_rgb(240, 120, 100)));
                             }
                         }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!backend_busy, egui::Button::new("Start FastFlowLM"))
+                                .on_hover_text("Start the backend with these values if it is not already running")
+                                .clicked()
+                            {
+                                start_flm_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(!backend_busy, egui::Button::new("Restart FastFlowLM"))
+                                .on_hover_text("Stop the running FastFlowLM process, then start it again with these values")
+                                .clicked()
+                            {
+                                restart_flm_clicked = true;
+                            }
+                            if backend_busy {
+                                ui.label(RichText::new("working…").small().weak());
+                            }
+                        });
                     });
 
                     ui.collapsing("Tools", |ui| {
                         ui.checkbox(&mut d.tools.enabled, "Allow the model to call local tools");
-                        ui.label("Calculator and SymPy run without confirmation; every other tool asks first.");
-                        ui.label("Python interpreter for SymPy (empty = auto-detect)");
+                        ui.label("Calculator, math and SymPy run without confirmation; every other tool asks first.");
+                        ui.label("SymPy uses the bundled Python 3.12 + SymPy runtime (unpacked automatically, no install needed).");
+                        ui.label("Python interpreter override for SymPy (empty = use the bundled Python)");
                         ui.text_edit_singleline(&mut d.tools.python_path);
                         ui.horizontal(|ui| {
                             ui.label("SymPy timeout (s)");
@@ -1512,6 +1829,15 @@ impl SaccadeApp {
                 });
             });
         self.show_settings = open;
+        if start_flm_clicked || restart_flm_clicked {
+            // Use the Settings draft so the buttons act on unsaved edits too.
+            let backend = self
+                .settings_draft
+                .as_ref()
+                .map(|d| d.backend.clone())
+                .unwrap_or_else(|| self.config.backend.clone());
+            self.manual_flm_action(backend, restart_flm_clicked, ctx);
+        }
         if check_updates_now && !save_clicked {
             // Keep the draft; the check does not close Settings.
             self.status = Some("Checking GitHub for updates…".into());
@@ -1825,6 +2151,7 @@ impl eframe::App for SaccadeApp {
 
         let mut picked_model: Option<String> = None;
         let mut refresh_list = false;
+        let mut flm_clicked = false;
         egui::Panel::top("header").show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Saccade").strong());
@@ -1898,6 +2225,19 @@ impl eframe::App for SaccadeApp {
                     if header_button(ui, HeaderIcon::History, None, "History") {
                         self.show_history = !self.show_history;
                     }
+                    if header_button(
+                        ui,
+                        HeaderIcon::Restart,
+                        None,
+                        if self.backend_busy {
+                            "FastFlowLM: working…"
+                        } else {
+                            "Start / restart the FastFlowLM backend"
+                        },
+                    ) && !self.backend_busy
+                    {
+                        flm_clicked = true;
+                    }
                     if header_button(ui, HeaderIcon::Plus, Some("New"), "New conversation") {
                         self.new_conversation(ctx);
                     }
@@ -1913,6 +2253,12 @@ impl eframe::App for SaccadeApp {
         if refresh_list {
             self.models_error = None;
             self.refresh_models(ctx);
+        }
+        if flm_clicked {
+            // Restart handles both cases: a running FLM is stopped first; if
+            // nothing runs, it simply starts the backend.
+            let backend = self.config.backend.clone();
+            self.manual_flm_action(backend, true, ctx);
         }
         if let Some(m) = picked_model {
             if m != self.config.backend.model {
@@ -2080,6 +2426,7 @@ impl eframe::App for SaccadeApp {
 enum HeaderIcon {
     Plus,
     History,
+    Restart,
     Settings,
     Close,
 }
@@ -2108,6 +2455,21 @@ fn paint_icon(
             painter.circle_stroke(c, 5.6, stroke);
             painter.line_segment([c, egui::pos2(c.x, c.y - 3.6)], stroke);
             painter.line_segment([c, egui::pos2(c.x + 2.6, c.y + 0.9)], stroke);
+        }
+        HeaderIcon::Restart => {
+            // Circular arrow: ~300° arc with an arrowhead at the open end.
+            let radius = 5.6f32;
+            let mut pts: Vec<egui::Pos2> = Vec::new();
+            let steps = 20;
+            for k in 0..=steps {
+                let a = (-60.0 + 300.0 * (k as f32 / steps as f32)).to_radians();
+                pts.push(egui::pos2(c.x + radius * a.cos(), c.y + radius * a.sin()));
+            }
+            let end = *pts.last().unwrap();
+            painter.add(egui::Shape::line(pts, stroke));
+            let tip = egui::pos2(end.x, end.y);
+            painter.line_segment([tip, egui::pos2(tip.x + 3.4, tip.y - 1.2)], stroke);
+            painter.line_segment([tip, egui::pos2(tip.x + 0.6, tip.y - 3.6)], stroke);
         }
         HeaderIcon::Settings => {
             // Three horizontal sliders with knobs.

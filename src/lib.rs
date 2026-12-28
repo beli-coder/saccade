@@ -8,9 +8,11 @@
 //! * `platform`, `app` — Windows-only (eframe UI, Win32 hotkeys, capture, tray, tools).
 
 pub mod attachments;
+pub mod bundled_python;
 pub mod chat;
 pub mod citations;
 pub mod config;
+pub mod fastpath;
 pub mod flm;
 pub mod latex;
 pub mod logging;

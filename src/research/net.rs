@@ -6,7 +6,10 @@
 //! rebinding), responses are size-capped, and outbound requests are spaced by
 //! `research.min_interval_ms`.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -20,6 +23,19 @@ const MAX_REDIRECTS: usize = 4;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 static THROTTLE: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
+
+/// Accumulated time this process spent waiting on external network I/O
+/// (DNS, connect/TLS, send, body read, rate-limit spacing). Read/take it to
+/// separate `external_wait_ms` from local harness time.
+static EXTERNAL_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_external_wait_us() -> u64 {
+    EXTERNAL_WAIT_US.swap(0, Ordering::Relaxed)
+}
+
+fn add_external_wait(since: Instant) {
+    EXTERNAL_WAIT_US.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
 
 /// Ensure at least `min_interval_ms` between outbound research requests.
 pub async fn throttle(min_interval_ms: u64) {
@@ -35,10 +51,182 @@ pub async fn throttle(min_interval_ms: u64) {
     *last = Some(Instant::now());
 }
 
+#[derive(Clone)]
 pub struct Fetched {
     pub final_url: String,
     pub content_type: String,
     pub body: String,
+}
+
+// ---------------------------------------------------------------------------
+// In-memory response cache (recent normalized queries, TTL by freshness)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct CacheEntry {
+    fetched: Fetched,
+    stored: Instant,
+    ttl: Duration,
+}
+
+static RESPONSE_CACHE: std::sync::OnceLock<StdMutex<HashMap<String, CacheEntry>>> =
+    std::sync::OnceLock::new();
+const CACHE_MAX_ENTRIES: usize = 64;
+
+/// Drop every cached research response (tests, or when the user changes
+/// research settings).
+pub fn clear_response_cache() {
+    if let Some(c) = RESPONSE_CACHE.get() {
+        c.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push(h * 16 + l);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Cache TTL for one URL (its query is percent-decoded and inspected):
+/// - `None`: never cache or serve a stale copy for live/breaking requests
+///   ("right now", "breaking", "just now", "live update", ...).
+/// - 30 s: news / current-events / volatile queries ("news", "today", "latest",
+///   "weather", "score", "price", "current", ...).
+/// - 5 min: everything else (stable reference queries).
+pub fn cache_ttl(url: &str) -> Option<Duration> {
+    let text = percent_decode(url).to_ascii_lowercase();
+    const NO_CACHE: [&str; 10] = [
+        "right now",
+        "right this",
+        "breaking",
+        "just now",
+        "at the moment",
+        "this minute",
+        "right away",
+        "real-time",
+        "realtime",
+        "live update",
+    ];
+    if NO_CACHE.iter().any(|k| text.contains(k)) {
+        return None;
+    }
+    const FRESH: [&str; 19] = [
+        "news",
+        "today",
+        "tonight",
+        "latest",
+        "current",
+        "currently",
+        "weather",
+        "forecast",
+        "temperature",
+        "score",
+        "stock",
+        "price",
+        "exchange rate",
+        "update",
+        "election",
+        "this week",
+        "this morning",
+        "recent",
+        " now ",
+    ];
+    if FRESH.iter().any(|k| text.contains(k)) {
+        return Some(Duration::from_secs(30));
+    }
+    Some(Duration::from_secs(300))
+}
+
+fn cache_lookup(key: &str) -> Option<Fetched> {
+    let cache = RESPONSE_CACHE.get()?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(key) {
+        Some(entry) if entry.stored.elapsed() < entry.ttl => Some(entry.fetched.clone()),
+        Some(_) => {
+            map.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn cache_store(key: String, fetched: Fetched, ttl: Duration) {
+    let cache = RESPONSE_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, e| e.stored.elapsed() < e.ttl);
+    if map.len() >= CACHE_MAX_ENTRIES {
+        if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.stored).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(
+        key,
+        CacheEntry { fetched, stored: Instant::now(), ttl },
+    );
+}
+
+/// Pooled reqwest client pinned to one resolved origin. Reused across calls so
+/// TLS sessions and HTTP keep-alive/HTTP2 connections stay warm, while the
+/// per-request DNS pin still prevents rebinding.
+fn pooled_client(host: &str, port: u16, ip: IpAddr, cfg: &ResearchConfig) -> Result<reqwest::Client, String> {
+    static CLIENTS: std::sync::OnceLock<StdMutex<HashMap<String, reqwest::Client>>> =
+        std::sync::OnceLock::new();
+    let ua = user_agent(cfg);
+    let timeout = Duration::from_secs(cfg.request_timeout_s.max(5) as u64);
+    let key = format!("{host}|{port}|{ip}|{}|{}", timeout.as_secs(), ua);
+    let clients = CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Some(c) = clients.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(c.clone());
+    }
+    crate::ensure_tls_provider();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(timeout)
+        .user_agent(&ua)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(host, SocketAddr::new(ip, port))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))?;
+    clients.lock().unwrap_or_else(|e| e.into_inner()).insert(key, client.clone());
+    Ok(client)
 }
 
 fn user_agent(cfg: &ResearchConfig) -> String {
@@ -130,6 +318,13 @@ fn host_min_interval(host: &str) -> u64 {
 /// Fetch a URL with the research safety rules. `accept` sets the Accept header.
 pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<Fetched, String> {
     let mut current = url.trim().to_string();
+    // Hop-0 cache: a fresh hit returns in microseconds without any network I/O.
+    if cache_ttl(&current).is_some() {
+        let key = format!("{accept}|{current}");
+        if let Some(hit) = cache_lookup(&key) {
+            return Ok(hit);
+        }
+    }
     let mut rate_limit_retries = 0u8;
     let trusted_origin = trusted_searxng_origin(cfg);
     for hop in 0..=MAX_REDIRECTS {
@@ -145,29 +340,28 @@ pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<F
         }
         let host = parsed.host_str().ok_or("URL has no host")?.to_string();
         let port = parsed.port_or_known_default().unwrap_or(443);
+        let t_resolve = Instant::now();
         let ip = if trusted {
             resolve_trusted(&host, port).await?
         } else {
             resolve_public(&host, port).await?
         };
+        add_external_wait(t_resolve);
 
+        let t_throttle = Instant::now();
         throttle(cfg.min_interval_ms.max(host_min_interval(&host))).await;
-        crate::ensure_tls_provider();
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(cfg.request_timeout_s.max(5) as u64))
-            .user_agent(user_agent(cfg))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve(&host, SocketAddr::new(ip, port))
-            .build()
-            .map_err(|e| format!("HTTP client: {e}"))?;
+        add_external_wait(t_throttle);
+        // Pooled client: reuses the keep-alive/HTTP2 connection and TLS session
+        // for this pinned origin instead of building a fresh client per request.
+        let client = pooled_client(&host, port, ip, cfg)?;
+        let t_send = Instant::now();
         let resp = client
             .get(parsed.clone())
             .header(reqwest::header::ACCEPT, accept)
             .send()
             .await
             .map_err(|e| describe_transport_error(&host, e))?;
+        add_external_wait(t_send);
 
         let status = resp.status();
         if status.is_redirection() {
@@ -199,7 +393,9 @@ pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<F
             if rate_limit_retries == 0 && hop < MAX_REDIRECTS && wait <= Duration::from_secs(15) {
                 // One polite retry after the requested wait; never a retry loop.
                 rate_limit_retries += 1;
+                let t_wait = Instant::now();
                 tokio::time::sleep(wait).await;
+                add_external_wait(t_wait);
                 continue;
             }
             return Err(match retry {
@@ -221,18 +417,28 @@ pub async fn safe_get(cfg: &ResearchConfig, url: &str, accept: &str) -> Result<F
             .unwrap_or("")
             .to_string();
         let body = read_capped(resp).await?;
-        return Ok(Fetched {
+        let fetched = Fetched {
             final_url: current,
             content_type,
             body,
-        });
+        };
+        if let Some(ttl) = cache_ttl(&fetched.final_url) {
+            let key = format!("{accept}|{}", fetched.final_url);
+            cache_store(key, fetched.clone(), ttl);
+            if url.trim() != fetched.final_url {
+                cache_store(format!("{accept}|{}", url.trim()), fetched.clone(), ttl);
+            }
+        }
+        return Ok(fetched);
     }
     Err(format!("too many redirects fetching {url}"))
 }
 
 async fn read_capped(resp: reqwest::Response) -> Result<String, String> {
+    let t_read = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
+    let result = async {
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("reading response: {e}"))?;
         if buf.len() + chunk.len() > MAX_BODY_BYTES {
@@ -244,6 +450,10 @@ async fn read_capped(resp: reqwest::Response) -> Result<String, String> {
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).to_string())
+    }
+    .await;
+    add_external_wait(t_read);
+    result
 }
 
 fn describe_transport_error(host: &str, e: reqwest::Error) -> String {
@@ -304,5 +514,49 @@ mod tests {
         use super::super::extract::is_public_ip;
         let ip: IpAddr = "100.99.222.50".parse().unwrap();
         assert!(!is_public_ip(ip));
+    }
+
+    #[test]
+    fn cache_ttl_separates_live_news_and_reference_queries() {
+        // Breaking / "right now" queries are never cached or served stale.
+        for url in [
+            "https://searx/search?q=score+right+now&format=json",
+            "https://searx/search?q=score%20right%20now&format=json",
+            "https://searx/search?q=breaking+news&format=json",
+            "https://searx/search?q=just+now+update&format=json",
+        ] {
+            assert_eq!(cache_ttl(url), None, "{url}");
+        }
+        // News / current-events queries get a short 30 s TTL.
+        for url in [
+            "https://searx/search?q=world+news&format=json",
+            "https://searx/search?q=weather+today&format=json",
+            "https://searx/search?q=nba+score&format=json",
+        ] {
+            assert_eq!(cache_ttl(url), Some(Duration::from_secs(30)), "{url}");
+        }
+        // Stable reference queries get the 5-minute TTL.
+        for url in [
+            "https://searx/search?q=capital+of+australia&format=json",
+            "https://en.wikipedia.org/w/api.php?action=query&titles=Curie",
+        ] {
+            assert_eq!(cache_ttl(url), Some(Duration::from_secs(300)), "{url}");
+        }
+    }
+
+    #[test]
+    fn response_cache_returns_and_expires_entries() {
+        clear_response_cache();
+        let key = "test|https://example.test/x".to_string();
+        let fetched = Fetched {
+            final_url: "https://example.test/x".into(),
+            content_type: "text/plain".into(),
+            body: "ok".into(),
+        };
+        cache_store(key.clone(), fetched.clone(), Duration::from_secs(60));
+        let hit = cache_lookup(&key).expect("cache hit");
+        assert_eq!(hit.body, "ok");
+        clear_response_cache();
+        assert!(cache_lookup(&key).is_none());
     }
 }

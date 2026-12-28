@@ -1230,24 +1230,24 @@ pub fn bring_own_window_to_front() -> bool {
     force_foreground_own_window()
 }
 
-/// Is a FastFlowLM process (`flm.exe` or similar) already running?
-pub fn flm_process_running() -> bool {
+/// PIDs of running FastFlowLM processes (`flm.exe`, `flm-*`, or a configured
+/// executable file name such as `my-flm-server.exe`).
+pub fn flm_processes(extra_names: &[String]) -> Vec<u32> {
+    let mut pids = Vec::new();
     unsafe {
         use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() {
-            return false;
+            return pids;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = false;
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
                 let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                if name == "flm.exe" || name.starts_with("flm-") || name.starts_with("flm_") {
-                    found = true;
-                    break;
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if crate::flm::is_flm_process_name(&name, extra_names) {
+                    pids.push(entry.th32ProcessID);
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
@@ -1255,6 +1255,11 @@ pub fn flm_process_running() -> bool {
             }
         }
         CloseHandle(snap);
-        found
     }
+    pids
+}
+
+/// Is a FastFlowLM process (`flm.exe` or similar) already running?
+pub fn flm_process_running() -> bool {
+    !flm_processes(&[]).is_empty()
 }

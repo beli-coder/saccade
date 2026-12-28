@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use chrono::Offset;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -217,6 +218,57 @@ pub fn estimate_tokens_text(text: &str) -> u32 {
     ((ascii + 3) / 4 + non_ascii) as u32
 }
 
+/// `Current date/time: YYYY-MM-DD HH:MM (Weekday, UTC±HH:MM)` for a given
+/// local clock reading, using that clock's UTC offset (including DST).
+pub fn live_time_line<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> String {
+    let total = now.offset().fix().local_minus_utc();
+    let sign = if total < 0 { '-' } else { '+' };
+    let abs = total.unsigned_abs();
+    let local = now.naive_local();
+    format!(
+        "Current date/time: {} ({}, UTC{}{:02}:{:02})",
+        local.format("%Y-%m-%d %H:%M"),
+        local.format("%A"),
+        sign,
+        abs / 3600,
+        (abs % 3600) / 60
+    )
+}
+
+/// Live local date/time line for the OS local timezone, computed fresh on every
+/// call (never cached, never hardcoded).
+pub fn local_time_line() -> String {
+    live_time_line(&chrono::Local::now())
+}
+
+/// Prefix-cache-safe live time injection: appends the timestamp to the content
+/// of the latest user message, AFTER the static system prompt and all stable
+/// history. The system prompt and tool schemas are untouched, and the stored
+/// conversation is never modified (only the API copy sent this request).
+pub fn inject_live_time(api_messages: &mut [Value], line: &str) {
+    let Some(msg) = api_messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+    else {
+        return;
+    };
+    match msg.get_mut("content") {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                s.push_str("\n\n");
+            }
+            s.push_str(line);
+        }
+        Some(Value::Array(parts)) => {
+            parts.push(json!({"type": "text", "text": line}));
+        }
+        _ => {
+            msg["content"] = Value::String(line.to_string());
+        }
+    }
+}
+
 pub fn estimate_image_tokens(_image: &ImageAttachment) -> u32 {
     512
 }
@@ -266,7 +318,7 @@ pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32) {
 /// Extra instruction appended when tools are on. Small local models often
 /// answer from memory or describe a calculation instead of calling the tool;
 /// this reminder is kept short so it does not crowd the context.
-pub const TOOLS_ACTIVE_NOTE: &str = "\n\nTOOLS ARE ENABLED for this request. To call a tool, emit the tool call and stop; its result arrives next. Use `calculator` or `math` instead of doing math in your head, and call `capture_screen` or a research tool when the request depends on the screen or on external facts. For a chart, write a ```saccade-plot fenced JSON block.";
+pub const TOOLS_ACTIVE_NOTE: &str = "\n\nTOOLS ARE ENABLED for this request. To call a tool, emit the tool call and stop; its result arrives next. Use `sympy` (bundled, always available), `math` or `calculator` instead of doing math in your head, and call `capture_screen` or a research tool when the request depends on the screen or on external facts. Your answer renders richly: write math as LaTeX in $...$ (inline) or $$...$$ (own line), never ASCII like x^2; for any graph write a fenced ```saccade-plot block containing only JSON with keys title, x_label, y_label and series: [{name, points: [[x, y], ...], color}]; use Markdown pipe tables for comparisons; cite research facts as [S1], [S2], ... matching the tool output.";
 
 /// Full system prompt for one request: the user's configured prompt, the
 /// tools reminder when tools are advertised, and the research addendum.

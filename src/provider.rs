@@ -2,6 +2,7 @@
 //!
 //! Scope is local-only by design: the URL must point at the loopback interface.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -20,9 +21,59 @@ pub struct ChatParams {
     /// Optional API field name for the reasoning toggle (empty = send nothing).
     pub reasoning_param: String,
     pub reasoning_on_value: String,
+    /// Value sent for `reasoning_param` when reasoning is off (empty = send nothing).
+    pub reasoning_off_value: String,
     pub reasoning: bool,
     /// Whether to advertise tools.
     pub tools: bool,
+}
+
+/// Timing and KV-cache figures reported by FastFlowLM in the final usage
+/// chunk of a streamed response (`stream_options.include_usage: true`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageMetrics {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub active_kv_tokens: Option<u64>,
+    pub prefill_duration_ttft: Option<f64>,
+    pub decoding_duration: Option<f64>,
+    pub prefill_speed_tps: Option<f64>,
+    pub decoding_speed_tps: Option<f64>,
+}
+
+impl UsageMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens.is_none()
+            && self.completion_tokens.is_none()
+            && self.cached_tokens.is_none()
+            && self.active_kv_tokens.is_none()
+            && self.prefill_duration_ttft.is_none()
+            && self.decoding_duration.is_none()
+            && self.prefill_speed_tps.is_none()
+            && self.decoding_speed_tps.is_none()
+    }
+
+    /// One-line debug/trace summary of the backend speed figures.
+    pub fn log_line(&self) -> String {
+        fn num(v: Option<u64>) -> String {
+            v.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+        }
+        fn fnum(v: Option<f64>) -> String {
+            v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".into())
+        }
+        format!(
+            "decoding_speed_tps={} prefill_speed_tps={} prefill_duration_ttft={} decoding_duration={} cached_tokens={} active_kv_tokens={} prompt_tokens={} completion_tokens={}",
+            fnum(self.decoding_speed_tps),
+            fnum(self.prefill_speed_tps),
+            fnum(self.prefill_duration_ttft),
+            fnum(self.decoding_duration),
+            num(self.cached_tokens),
+            num(self.active_kv_tokens),
+            num(self.prompt_tokens),
+            num(self.completion_tokens),
+        )
+    }
 }
 
 /// Events emitted while one streaming request is in flight.
@@ -46,6 +97,9 @@ pub enum ProviderEvent {
         tool_calls: Vec<ToolCall>,
         prompt_tokens: Option<u64>,
         completion_tokens: Option<u64>,
+        /// FLM timing/KV figures from the usage chunk (present when the
+        /// backend sends `stream_options.include_usage`).
+        usage: Option<UsageMetrics>,
     },
     Error { message: String },
 }
@@ -68,6 +122,7 @@ pub struct StreamState {
     finish_reason: Option<String>,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    usage: UsageMetrics,
     /// The `[DONE]` completion marker was seen.
     pub done: bool,
     /// Backend-reported error message, if any.
@@ -105,12 +160,37 @@ impl StreamState {
             self.error = Some(msg.to_string());
             return out;
         }
-        if let Some(usage) = v.get("usage") {
+        if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
             if let Some(p) = usage.get("prompt_tokens").and_then(|x| x.as_u64()) {
                 self.prompt_tokens = Some(p);
+                self.usage.prompt_tokens = Some(p);
             }
             if let Some(c) = usage.get("completion_tokens").and_then(|x| x.as_u64()) {
                 self.completion_tokens = Some(c);
+                self.usage.completion_tokens = Some(c);
+            }
+            // FLM extensions: cached prompt tokens, active KV context, TTFT and
+            // decode speed. Absent on other OpenAI-compatible servers.
+            if let Some(c) = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|x| x.as_u64())
+                .or_else(|| usage.get("cached_tokens").and_then(|x| x.as_u64()))
+            {
+                self.usage.cached_tokens = Some(c);
+            }
+            if let Some(k) = usage.get("active_kv_tokens").and_then(|x| x.as_u64()) {
+                self.usage.active_kv_tokens = Some(k);
+            }
+            for (key, slot) in [
+                ("prefill_duration_ttft", &mut self.usage.prefill_duration_ttft),
+                ("decoding_duration", &mut self.usage.decoding_duration),
+                ("prefill_speed_tps", &mut self.usage.prefill_speed_tps),
+                ("decoding_speed_tps", &mut self.usage.decoding_speed_tps),
+            ] {
+                if let Some(v) = usage.get(key).and_then(|x| x.as_f64()) {
+                    *slot = Some(v);
+                }
             }
         }
         let Some(choice) = v.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()) else {
@@ -229,6 +309,12 @@ impl Provider {
         }
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(1500))
+            // Localhost latency: disable Nagle so small SSE/request writes are
+            // not delayed by delayed-ACK (~40 ms stalls observed on Windows).
+            .tcp_nodelay(true)
+            // Keep the loopback keep-alive connection warm across turns.
+            .pool_idle_timeout(Duration::from_secs(300))
+            .pool_max_idle_per_host(4)
             .no_proxy()
             .build()
             .map_err(|e| format!("HTTP client: {e}"))?;
@@ -241,6 +327,12 @@ impl Provider {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Warm the pooled localhost connection at startup (GET /models, errors
+    /// ignored). The client itself is reused for the life of the app.
+    pub async fn warm(&self) {
+        let _ = self.list_models().await;
     }
 
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -289,25 +381,63 @@ impl Provider {
     where
         F: FnMut(ProviderEvent) + Send,
     {
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = match self.auth(self.client.post(&url).json(payload)).send().await {
-            Ok(r) => r,
+        let body = match serde_json::to_vec(payload) {
+            Ok(b) => b,
             Err(e) => {
-                emit(ProviderEvent::Error {
-                    message: friendly_transport_error(&e, &self.base_url),
-                });
+                emit(ProviderEvent::Error { message: format!("could not serialize request: {e}") });
                 return;
             }
         };
+        match self.post_chat_bytes(&body).await {
+            Ok(resp) => self.consume_stream(resp, emit).await,
+            Err(message) => emit(ProviderEvent::Error { message }),
+        }
+    }
+
+    /// POST a pre-serialized `/chat/completions` body and return once response
+    /// headers arrive. This is the exact point the turnaround budget ends (the
+    /// request is on the wire; FLM prefill/decode happens afterwards).
+    pub async fn post_chat_bytes(&self, body: &[u8]) -> Result<reqwest::Response, String> {
+        self.post_chat_bytes_timed(body.to_vec(), Arc::new(std::sync::OnceLock::new())).await
+    }
+
+    /// Like [`Provider::post_chat_bytes`], but records the instant the request
+    /// body is handed to the HTTP stack (hyper polls it while writing the POST).
+    /// That is the exact end of the tool-call turnaround budget: it does not
+    /// wait for the backend's response headers, prefill or decode.
+    pub async fn post_chat_bytes_timed(
+        &self,
+        body: Vec<u8>,
+        sent: Arc<std::sync::OnceLock<std::time::Instant>>,
+    ) -> Result<reqwest::Response, String> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut pending = Some(body);
+        let stream = futures_util::stream::once(async move {
+            let bytes = pending.take().unwrap_or_default();
+            let _ = sent.set(std::time::Instant::now());
+            Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(bytes))
+        });
+        let req = self
+            .auth(self.client.post(&url))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::wrap_stream(stream));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| friendly_transport_error(&e, &self.base_url))?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            emit(ProviderEvent::Error {
-                message: http_error_message(status.as_u16(), &body),
-            });
-            return;
+            return Err(http_error_message(status.as_u16(), &body));
         }
+        Ok(resp)
+    }
 
+    /// Decode an in-flight streaming response into [`ProviderEvent`]s.
+    pub async fn consume_stream<F>(&self, resp: reqwest::Response, mut emit: F)
+    where
+        F: FnMut(ProviderEvent) + Send,
+    {
         let mut stream = resp.bytes_stream();
         let mut decoder = SseDecoder::new();
         let mut state = StreamState::new();
@@ -365,11 +495,13 @@ impl Provider {
                 tc.kind = "function".into();
             }
         }
+        let usage = if state.usage.is_empty() { None } else { Some(state.usage.clone()) };
         emit(ProviderEvent::Finished {
             finish_reason: state.finish_reason,
             tool_calls,
             prompt_tokens: state.prompt_tokens,
             completion_tokens: state.completion_tokens,
+            usage,
         });
     }
 }
@@ -379,22 +511,29 @@ pub fn build_payload(params: &ChatParams, api_messages: Vec<Value>, tools: Optio
         "model": params.model,
         "messages": api_messages,
         "stream": true,
+        // Always ask for the final usage chunk: it carries FLM's timing and KV
+        // cache figures (decoding_speed_tps, prefill_duration_ttft, cached_tokens,
+        // active_kv_tokens) which Saccade logs for every response.
+        "stream_options": {"include_usage": true},
         "temperature": params.temperature,
         "max_tokens": params.max_tokens,
     });
-    if params.reasoning
-        && !params.reasoning_param.trim().is_empty()
-        && !params.reasoning_on_value.trim().is_empty()
-    {
-        let val = params.reasoning_on_value.trim();
-        // Numeric values are sent as numbers, "true"/"false" as booleans, else strings.
-        payload[params.reasoning_param.trim()] = match val.parse::<f64>() {
-            Ok(n) if n.fract() == 0.0 => json!(n as i64),
-            Ok(n) => json!(n),
-            Err(_) if val.eq_ignore_ascii_case("true") => json!(true),
-            Err(_) if val.eq_ignore_ascii_case("false") => json!(false),
-            Err(_) => json!(val),
+    if !params.reasoning_param.trim().is_empty() {
+        let val = if params.reasoning {
+            params.reasoning_on_value.trim()
+        } else {
+            params.reasoning_off_value.trim()
         };
+        if !val.is_empty() {
+            // Numeric values are sent as numbers, "true"/"false" as booleans, else strings.
+            payload[params.reasoning_param.trim()] = match val.parse::<f64>() {
+                Ok(n) if n.fract() == 0.0 => json!(n as i64),
+                Ok(n) => json!(n),
+                Err(_) if val.eq_ignore_ascii_case("true") => json!(true),
+                Err(_) if val.eq_ignore_ascii_case("false") => json!(false),
+                Err(_) => json!(val),
+            };
+        }
     }
     if params.tools {
         if let Some(tools) = tools {
@@ -469,6 +608,7 @@ mod tests {
             max_tokens: 128,
             reasoning_param: "reasoning_effort".into(),
             reasoning_on_value: "low".into(),
+            reasoning_off_value: String::new(),
             reasoning: false,
             tools: false,
         }
@@ -695,6 +835,31 @@ mod tests {
     }
 
     #[test]
+    fn payload_thinking_toggle_and_flm_fast_defaults() {
+        let off = ChatParams {
+            reasoning_param: "think".into(),
+            reasoning_on_value: "true".into(),
+            reasoning_off_value: "false".into(),
+            reasoning: false,
+            temperature: 0.0,
+            ..chat_params()
+        };
+        let payload = build_payload(&off, vec![json!({"role": "user", "content": "hi"})], None);
+        assert_eq!(payload["think"], json!(false));
+        assert_eq!(payload["temperature"], json!(0.0));
+        assert_eq!(payload["stream"], json!(true));
+        assert_eq!(payload["stream_options"]["include_usage"], json!(true));
+        for forbidden in ["presence_penalty", "repetition_penalty", "top_k", "min_p", "response_format", "top_p", "frequency_penalty"] {
+            assert!(payload.get(forbidden).is_none(), "{forbidden} must stay unset on the greedy path");
+        }
+        let on = ChatParams { reasoning: true, temperature: 1.0, ..off.clone() };
+        let payload = build_payload(&on, vec![json!({"role": "user", "content": "hi"})], None);
+        assert_eq!(payload["think"], json!(true));
+        assert_eq!(payload["temperature"], json!(1.0));
+        assert!(payload.get("stream_options").is_some());
+    }
+
+    #[test]
     fn payload_reasoning_and_tools_optional() {
         let p = ChatParams { reasoning: true, reasoning_on_value: "high".into(), tools: true, ..chat_params() };
         let tools = crate::tools::specs();
@@ -711,7 +876,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"more\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":4},\"active_kv_tokens\":9,\"prefill_duration_ttft\":0.25,\"decoding_duration\":0.5,\"prefill_speed_tps\":4.0,\"decoding_speed_tps\":4.0}}\n\n",
             "data: [DONE]\n\n",
         );
         let (url, server) = mock_server(vec![vec![sse_response(body)]]);
@@ -723,12 +888,22 @@ mod tests {
         assert_eq!(content, "Hello");
         assert_eq!(reasoning, "think more");
         let finished = events.iter().find_map(|e| match e {
-            ProviderEvent::Finished { finish_reason, prompt_tokens, completion_tokens, .. } => {
-                Some((finish_reason.clone(), *prompt_tokens, *completion_tokens))
+            ProviderEvent::Finished { finish_reason, prompt_tokens, completion_tokens, usage, .. } => {
+                Some((finish_reason.clone(), *prompt_tokens, *completion_tokens, usage.clone()))
             }
             _ => None,
         });
-        assert_eq!(finished, Some((Some("stop".into()), Some(5), Some(2))));
+        assert_eq!(finished.as_ref().map(|f| (f.0.clone(), f.1, f.2)), Some((Some("stop".into()), Some(5), Some(2))));
+        let usage = finished.unwrap().3.expect("usage metrics");
+        assert_eq!(usage.cached_tokens, Some(4));
+        assert_eq!(usage.active_kv_tokens, Some(9));
+        assert_eq!(usage.prefill_duration_ttft, Some(0.25));
+        assert_eq!(usage.decoding_duration, Some(0.5));
+        assert_eq!(usage.decoding_speed_tps, Some(4.0));
+        assert!(usage.log_line().contains("decoding_speed_tps=4.00"));
+        assert!(usage.log_line().contains("prefill_duration_ttft=0.25"));
+        assert!(usage.log_line().contains("cached_tokens=4"));
+        assert!(usage.log_line().contains("active_kv_tokens=9"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "saccade"
-version = "0.1.0-prealpha.10"
+version = "0.1.0-prealpha.11"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -18,12 +18,14 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 toml = "1"
 base64 = "0.23"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 egui = { version = "0.38.1", default-features = false }
@@ -37,12 +39,12 @@ num-complex = "0.4"
 
 [target.'cfg(not(windows))'.dependencies]
 # Tests on the development host use rustls with the ring provider (no system OpenSSL needed).
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "charset", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "charset", "rustls-no-provider", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 # Windows uses the native TLS stack (SChannel), so no OpenSSL or CMake is needed to build.
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "charset", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "query", "charset", "native-tls", "http2"] }
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 windows-sys = { version = "0.101.0", features = [
   "Win32_Foundation",

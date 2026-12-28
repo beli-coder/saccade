@@ -9,10 +9,11 @@
 //!   operations and structured fields. No arbitrary code is passed through.
 //! * Runs as a child process with a hard timeout and no network use.
 
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -488,14 +489,23 @@ fn probe(program: &str, leading_args: &[String]) -> Option<String> {
     if version.is_empty() { None } else { Some(version) }
 }
 
-fn candidates(preferred: &str) -> Vec<(String, Vec<String>)> {
+/// Candidate interpreters, in order: an explicit `tools.python_path` override,
+/// the bundled Python + SymPy that ships inside Saccade, then system Pythons.
+/// Returns the candidates and any setup problem encountered while preparing
+/// the bundled interpreter (so the final error can say why it was skipped).
+fn candidates(preferred: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     let p = preferred.trim();
     if !p.is_empty() {
         out.push((p.to_string(), Vec::new()));
     }
     #[cfg(windows)]
     {
+        match crate::bundled_python::ensure_bundle() {
+            Ok(dir) => out.push((dir.join("python.exe").to_string_lossy().into_owned(), Vec::new())),
+            Err(e) => problems.push(format!("bundled Python could not be prepared: {e}")),
+        }
         out.push(("python".into(), Vec::new()));
         out.push(("py".into(), vec!["-3".into()]));
         out.push(("python3".into(), Vec::new()));
@@ -503,10 +513,11 @@ fn candidates(preferred: &str) -> Vec<(String, Vec<String>)> {
     }
     #[cfg(not(windows))]
     {
+        let _ = &mut problems;
         out.push(("python3".into(), Vec::new()));
         out.push(("python".into(), Vec::new()));
     }
-    out
+    (out, problems)
 }
 
 /// Find (and cache) a Python interpreter that can import SymPy.
@@ -518,8 +529,9 @@ pub fn runtime(preferred: &str) -> Result<PythonRuntime, String> {
             return Ok(rt.clone());
         }
     }
+    let (cands, problems) = candidates(&key);
     let mut tried = Vec::new();
-    for (program, args) in candidates(&key) {
+    for (program, args) in cands {
         tried.push(program.clone());
         if let Some(version) = probe(&program, &args) {
             let rt = PythonRuntime {
@@ -531,12 +543,21 @@ pub fn runtime(preferred: &str) -> Result<PythonRuntime, String> {
             return Ok(rt);
         }
     }
-    Err(format!(
-        "SymPy is unavailable: no Python 3 interpreter with the `sympy` package was found (tried: {}). \
-         Install Python 3 from python.org, run `pip install sympy` once, or set the Python path in \
-         Saccade Settings -> Tools. Do the math by hand in the meantime.",
+    let mut msg = format!(
+        "SymPy is unavailable: no Python 3 interpreter with the `sympy` package could be started (tried: {}).",
         tried.join(", ")
-    ))
+    );
+    for p in &problems {
+        msg.push_str(" ");
+        msg.push_str(p);
+        msg.push('.');
+    }
+    msg.push_str(
+        " Saccade normally extracts its own bundled Python + SymPy to the data directory; \
+         check that this folder is writable, or set a Python path in Saccade Settings -> Tools. \
+         Use the `math` tool in the meantime.",
+    );
+    Err(msg)
 }
 
 fn ensure_script() -> Result<PathBuf, String> {
@@ -552,34 +573,161 @@ fn ensure_script() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Execute the `sympy` tool call. Returns text for the model's tool message.
-pub fn execute_tool(ctx: &ToolContext, args: &Value) -> Result<String, String> {
-    let req = build_request(args)?;
-    let rt = runtime(&ctx.python_path)?;
-    let script = ensure_script()?;
-    let payload = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
-    let timeout = Duration::from_secs(ctx.sympy_timeout_s.clamp(3, 120) as u64);
+// ---------------------------------------------------------------------------
+// Warm SymPy worker
+// ---------------------------------------------------------------------------
+//
+// Spawning Python + importing SymPy costs ~0.5 s every call. A persistent
+// `sympy_tool.py --worker` child (one JSON request per stdin line, one JSON
+// reply per stdout line) pays that cost once, so normal expressions answer in
+// a few milliseconds. The worker is keyed by interpreter (python_path); a
+// timeout or crash kills it and the next call respawns. One-shot spawning
+// remains as a fallback if the worker cannot be started.
+
+struct SympyWorker {
+    key: String,
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<String>,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl SympyWorker {
+    fn recycle(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static WORKER: OnceLock<Mutex<Option<SympyWorker>>> = OnceLock::new();
+
+fn worker_slot() -> &'static Mutex<Option<SympyWorker>> {
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+fn worker_key(rt: &PythonRuntime) -> String {
+    format!("{}|{}", rt.program, rt.leading_args.join(" "))
+}
+
+fn spawn_worker(rt: &PythonRuntime, script: &Path) -> Result<SympyWorker, String> {
     let mut cmd = command_for(&rt.program, &rt.leading_args);
-    cmd.arg(&script);
-    let child = cmd
+    cmd.arg(script).arg("--worker");
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start Python (`{}`): {e}", rt.program))?;
-    let started = Instant::now();
-    let out = run_child_collect(child, Some(payload), timeout)?;
-    let elapsed_ms = started.elapsed().as_millis();
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let reply: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let detail = clip(err.trim(), 300);
-            return Err(if detail.is_empty() {
-                format!("SymPy returned an unexpected response (exit ok: {}).", out.status_ok)
-            } else {
-                format!("SymPy failed: {detail}")
-            });
+    let stdin = child.stdin.take().ok_or("worker stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
+    let stderr_pipe = child.stderr.take();
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
         }
+    });
+    let stderr = Arc::new(Mutex::new(String::new()));
+    if let Some(pipe) = stderr_pipe {
+        let buf = stderr.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                if b.len() < 1800 {
+                    b.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+    }
+    Ok(SympyWorker { key: worker_key(rt), child, stdin, rx, stderr })
+}
+
+fn take_stderr_tail(w: &SympyWorker) -> String {
+    let b = w.stderr.lock().unwrap_or_else(|e| e.into_inner());
+    clip(b.trim(), 300)
+}
+
+/// Send one request to the persistent worker and wait for one reply line.
+/// Transport failures (timeout, dead worker, malformed output) return Err after
+/// killing the worker so the caller can fall back to a one-shot run. A normal
+/// tool error (`{"ok": false, ...}`) is returned as Ok(reply).
+fn worker_request(
+    rt: &PythonRuntime,
+    script: &Path,
+    req: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let key = worker_key(rt);
+    let slot = worker_slot();
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_spawn = match guard.as_ref() {
+        Some(w) => w.key != key,
+        None => true,
     };
+    if needs_spawn {
+        if let Some(old) = guard.take() {
+            old.recycle();
+        }
+        *guard = Some(spawn_worker(rt, script)?);
+    }
+    let worker = guard.as_mut().expect("worker spawned");
+    let mut line = serde_json::to_string(req).map_err(|e| format!("encode request: {e}"))?;
+    line.push('\n');
+    if let Err(e) = worker.stdin.write_all(line.as_bytes()).and_then(|_| worker.stdin.flush()) {
+        let old = guard.take().expect("worker present");
+        old.recycle();
+        return Err(format!("could not send request to the SymPy worker: {e}"));
+    }
+    match worker.rx.recv_timeout(timeout) {
+        Ok(reply_line) => match serde_json::from_str::<Value>(&reply_line) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let tail = take_stderr_tail(worker);
+                let old = guard.take().expect("worker present");
+                old.recycle();
+                Err(if tail.is_empty() {
+                    "SymPy worker returned an unexpected response".to_string()
+                } else {
+                    format!("SymPy worker failed: {tail}")
+                })
+            }
+        },
+        Err(RecvTimeoutError::Timeout) => {
+            let old = guard.take().expect("worker present");
+            old.recycle();
+            Err(format!("no answer within {} s", timeout.as_secs()))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let tail = take_stderr_tail(worker);
+            let old = guard.take().expect("worker present");
+            old.recycle();
+            Err(if tail.is_empty() {
+                "SymPy worker exited unexpectedly".to_string()
+            } else {
+                format!("SymPy worker exited: {tail}")
+            })
+        }
+    }
+}
+
+/// Stop and clear the persistent SymPy worker (tests, or shutdown).
+pub fn shutdown_worker() {
+    if let Some(slot) = WORKER.get() {
+        if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            w.recycle();
+        }
+    }
+}
+
+fn format_reply(reply: &Value, elapsed_ms: u128) -> Result<String, String> {
     if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let msg = reply
             .get("error")
@@ -602,6 +750,49 @@ pub fn execute_tool(ctx: &ToolContext, args: &Value) -> Result<String, String> {
         answer.push_str(&format!("\n(SymPy took {:.1} s)", elapsed_ms as f64 / 1000.0));
     }
     Ok(answer)
+}
+
+/// Execute the `sympy` tool call. Returns text for the model's tool message.
+///
+/// Prefers the warm persistent worker (milliseconds for normal expressions);
+/// falls back to a one-shot Python process if the worker cannot be started or
+/// dies, so a bad interpreter still yields a clear error.
+pub fn execute_tool(ctx: &ToolContext, args: &Value) -> Result<String, String> {
+    let req = build_request(args)?;
+    let rt = runtime(&ctx.python_path)?;
+    let script = ensure_script()?;
+    let timeout = Duration::from_secs(ctx.sympy_timeout_s.clamp(3, 120) as u64);
+    let started = Instant::now();
+    match worker_request(&rt, &script, &req, timeout) {
+        Ok(reply) => return format_reply(&reply, started.elapsed().as_millis()),
+        Err(_worker_err) => {
+            // Fall through to a one-shot run for a detailed error or a fresh
+            // interpreter when the persistent worker cannot start.
+        }
+    }
+    let payload = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
+    let mut cmd = command_for(&rt.program, &rt.leading_args);
+    cmd.arg(&script);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start Python (`{}`): {e}", rt.program))?;
+    let started = Instant::now();
+    let out = run_child_collect(child, Some(payload), timeout)?;
+    let elapsed_ms = started.elapsed().as_millis();
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let reply: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let detail = clip(err.trim(), 300);
+            return Err(if detail.is_empty() {
+                format!("SymPy returned an unexpected response (exit ok: {}).", out.status_ok)
+            } else {
+                format!("SymPy failed: {detail}")
+            });
+        }
+    };
+    format_reply(&reply, elapsed_ms)
 }
 
 #[cfg(test)]

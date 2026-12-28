@@ -18,7 +18,8 @@ MAX_MATRIX_DIM = 12
 
 
 def emit(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False))
+    # One JSON reply per line (both one-shot mode and --worker mode).
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
@@ -35,9 +36,12 @@ except Exception as exc:  # pragma: no cover - depends on local Python
     sys.exit(0)
 
 
+class ToolFail(Exception):
+    """A user-facing tool error (bad arguments, unsupported operation)."""
+
+
 def fail(message):
-    emit({"ok": False, "error": str(message)})
-    sys.exit(0)
+    raise ToolFail(str(message))
 
 
 def clip(text):
@@ -295,19 +299,35 @@ def run(req):
     raise ValueError("unknown operation: %s" % op)
 
 
-def main():
-    raw = sys.stdin.read(200000)
+def handle_raw(raw):
     try:
         req = json.loads(raw or "{}")
         if not isinstance(req, dict):
             raise ValueError("request must be a JSON object")
     except Exception as exc:
-        emit({"ok": False, "error": "invalid request: %s" % exc})
-        return
+        return {"ok": False, "error": "invalid request: %s" % exc}
     try:
-        emit(run(req))
+        return run(req)
+    except ToolFail as exc:
+        return {"ok": False, "error": str(exc)}
     except Exception as exc:
-        emit({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+        return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+
+
+def main():
+    # --worker: long-lived loop, one JSON request per stdin line, one JSON reply
+    # per stdout line, so SymPy's import cost (hundreds of ms) is paid once.
+    if "--worker" in sys.argv[1:]:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            if line == "__quit__":
+                break
+            emit(handle_raw(line))
+        return
+    raw = sys.stdin.read(200000)
+    emit(handle_raw(raw))
 
 
 if __name__ == "__main__":

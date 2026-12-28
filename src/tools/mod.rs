@@ -22,6 +22,9 @@ pub struct ToolContext {
     pub python_path: String,
     /// Hard timeout for a SymPy evaluation, in seconds.
     pub sympy_timeout_s: u32,
+    /// Optional non-blocking URL opener override (tests use a mock; Windows
+    /// uses the fire-and-forget ShellExecuteW path).
+    pub open_url: Option<crate::fastpath::UrlOpener>,
 }
 
 impl ToolContext {
@@ -32,6 +35,7 @@ impl ToolContext {
             notes_dir,
             python_path: String::new(),
             sympy_timeout_s: 15,
+            open_url: None,
         }
     }
 
@@ -44,14 +48,13 @@ impl ToolContext {
 
 /// OpenAI `tools` array advertised to a capable local backend.
 ///
-/// `sympy` is only advertised when the user configured a Python interpreter:
-/// without one the call would always fail, and the built-in `math` tool covers
-/// the common symbolic work.
+/// `sympy` is advertised by default: Saccade bundles a Python 3 + SymPy runtime
+/// inside the executable (see `crate::bundled_python`), so it needs no setup.
+/// `tools.python_path` is only an optional interpreter override.
 pub fn specs_for(tools: &crate::config::ToolsConfig) -> Vec<Value> {
+    let _ = tools;
     let mut v = base_specs();
-    if !tools.python_path.trim().is_empty() {
-        v.push(sympy_spec());
-    }
+    v.push(sympy_spec());
     v
 }
 
@@ -211,7 +214,7 @@ fn sympy_spec() -> Value {
             "type": "function",
             "function": {
                 "name": "sympy",
-                "description": "Exact symbolic math with SymPy (local, deterministic). ALWAYS use this instead of guessing for: symbolic differentiation, indefinite or definite integration, solving equations and systems, simplifying/factoring/expanding, limits, Taylor series, substituting values, and matrix algebra (det, inverse, rref, rank, eigenvalues, eigenvectors, transpose, trace, nullspace, charpoly, multiply, power, linear solve). Write expressions in SymPy syntax: use * for multiplication and ** or ^ for powers, e.g. 'sin(x)*exp(x)' or 'x**2 - 5*x + 6'; an equation is 'lhs = rhs'.",
+                "description": "Exact symbolic math with SymPy (bundled local Python, deterministic, no setup). ALWAYS use this instead of guessing for: symbolic differentiation, indefinite or definite integration, solving equations and systems, simplifying/factoring/expanding, limits, Taylor series, substituting values, and matrix algebra (det, inverse, rref, rank, eigenvalues, eigenvectors, transpose, trace, nullspace, charpoly, multiply, power, linear solve). Write expressions in SymPy syntax: use * for multiplication and ** or ^ for powers, e.g. 'sin(x)*exp(x)' or 'x**2 - 5*x + 6'; an equation is 'lhs = rhs'.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -321,7 +324,7 @@ pub fn execute(ctx: &ToolContext, name: &str, arguments: &str) -> Result<String,
         }
         "open_url" => {
             let url = str_arg(&args, "url").ok_or("missing `url`")?;
-            open_url(url)?;
+            open_url_with(ctx, url)?;
             Ok(format!("Opened URL: {url}"))
         }
         "search_files" => {
@@ -401,10 +404,15 @@ fn open_path(path: &str) -> Result<(), String> {
     }
 }
 
-fn open_url(url: &str) -> Result<(), String> {
+/// Fire-and-forget URL open: never waits for the browser process. `ShellExecuteW`
+/// only starts the shell hand-off and returns.
+pub fn open_url_with(ctx: &ToolContext, url: &str) -> Result<(), String> {
     let lower = url.trim().to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err("only http/https URLs can be opened".into());
+    }
+    if let Some(open) = &ctx.open_url {
+        return open(url);
     }
     #[cfg(windows)]
     {
@@ -536,6 +544,7 @@ mod tests {
             notes_dir: dir.join("notes"),
             python_path: String::new(),
             sympy_timeout_s: 15,
+            open_url: None,
         };
         (ctx, dir)
     }
@@ -590,20 +599,16 @@ mod tests {
     }
 
     #[test]
-    fn sympy_is_only_advertised_when_python_is_configured() {
+    fn sympy_is_advertised_with_the_bundled_python() {
         let tools = crate::config::ToolsConfig::default();
-        let names = |t: &crate::config::ToolsConfig| -> Vec<String> {
-            specs_for(t)
-                .iter()
-                .filter_map(|v| v["function"]["name"].as_str().map(|s| s.to_string()))
-                .collect()
-        };
-        let default_names = names(&tools);
-        assert!(!default_names.contains(&"sympy".to_string()));
-        assert!(default_names.contains(&"math".to_string()));
-        let mut with_python = tools.clone();
-        with_python.python_path = "python".into();
-        assert!(names(&with_python).contains(&"sympy".to_string()));
+        let names: Vec<String> = specs_for(&tools)
+            .iter()
+            .filter_map(|v| v["function"]["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        // Bundled Python + SymPy ships with the app, so no configuration is needed.
+        assert!(names.contains(&"sympy".to_string()));
+        assert!(names.contains(&"math".to_string()));
+        assert!(names.contains(&"calculator".to_string()));
     }
 
     #[test]
