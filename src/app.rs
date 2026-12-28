@@ -426,6 +426,12 @@ fn image_thumb(
     }
 }
 
+/// A validated, user-approved typing request waiting for the next frame.
+struct PendingType {
+    id: String,
+    args: tools::TypeTextArgs,
+}
+
 struct SaccadeApp {
     config: Config,
     config_path: PathBuf,
@@ -459,6 +465,9 @@ struct SaccadeApp {
     /// Tool call id of an approved `capture_screen` whose capture runs at the
     /// start of the next frame, after the window has been hidden.
     pending_screen_capture: Option<String>,
+    /// Approved `type_text` call: runs at the start of the next frame so the
+    /// window can step aside while the text is typed into the selected box.
+    pending_type: Option<PendingType>,
     tool_round: usize,
     prev_window: Option<isize>,
     /// Window the user was looking at when Saccade last opened (or the last
@@ -476,6 +485,13 @@ struct SaccadeApp {
     send_started: Option<Instant>,
     /// Whether the first streamed token latency has been logged for this turn.
     first_token_logged: bool,
+    /// Decode speed reported by the backend for the most recent response
+    /// (`decoding_speed_tps`), shown as the header TPS marker.
+    last_tps: Option<f64>,
+    /// Live stream estimate: start of the first text delta and how many
+    /// characters of answer have arrived since (roughly 4 characters a token).
+    stream_started: Option<Instant>,
+    stream_chars: u64,
     /// Re-assert foreground on the frame after the window is shown.
     raise_pending: bool,
     /// A FastFlowLM start/restart is in progress (disables the backend buttons).
@@ -609,6 +625,7 @@ impl SaccadeApp {
             pending_confirm: None,
             awaiting_async_tool: None,
             pending_screen_capture: None,
+            pending_type: None,
             tool_round: 0,
             prev_window: None,
             capture_hint: None,
@@ -619,6 +636,9 @@ impl SaccadeApp {
             models_error: None,
             send_started: None,
             first_token_logged: false,
+            last_tps: None,
+            stream_started: None,
+            stream_chars: 0,
             raise_pending: false,
             backend_busy: false,
             template_cache: None,
@@ -803,6 +823,13 @@ impl SaccadeApp {
     // ----------------------------------------------------------------- event pump
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        // Remember the window the user is actually in: if they click a text
+        // box (or switch apps) after Saccade opened, later screen captures and
+        // typing should target that window, not the one from launch.
+        let fg = win::foreground_hwnd();
+        if fg != 0 && self.visible && !win::is_own_window(fg) {
+            self.remember_prev_window(fg);
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 UiEvent::Platform(pe) => self.handle_platform(pe, ctx),
@@ -988,15 +1015,45 @@ impl SaccadeApp {
         }
     }
 
+    /// One text chunk arrived: count its characters and keep a slow repaint
+    /// going so the header's live TPS marker keeps updating while streaming.
+    fn note_stream_delta(&mut self, ctx: &egui::Context, chars: u64) {
+        if self.stream_started.is_none() {
+            self.stream_started = Some(Instant::now());
+            if self.status.as_deref() == Some("Thinking…") {
+                self.status = Some("Answering…".into());
+            }
+        }
+        self.stream_chars = self.stream_chars.saturating_add(chars);
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    /// Tokens/second for the header marker: live estimate while streaming,
+    /// backend-reported decode speed once a response has finished.
+    fn tps_marker_text(&self) -> Option<String> {
+        if self.busy {
+            let t0 = self.stream_started?;
+            let secs = t0.elapsed().as_secs_f64();
+            if secs < 0.5 || self.stream_chars < 40 {
+                return None;
+            }
+            let tps = (self.stream_chars as f64 / 4.0) / secs;
+            return Some(format!("~{tps:.0} tok/s"));
+        }
+        self.last_tps.map(|t| format!("{t:.1} tok/s"))
+    }
+
     fn handle_provider(&mut self, ev: ProviderEvent, ctx: &egui::Context) {
         match ev {
             ProviderEvent::ContentDelta(text) => {
+                self.note_stream_delta(ctx, text.chars().count() as u64);
                 self.apply_stream_text(Some(TextUpdate::Delta(text)), None);
             }
             ProviderEvent::ContentSnapshot(text) => {
                 self.apply_stream_text(Some(TextUpdate::Snapshot(text)), None);
             }
             ProviderEvent::ReasoningDelta(text) => {
+                self.note_stream_delta(ctx, text.chars().count() as u64);
                 self.apply_stream_text(None, Some(TextUpdate::Delta(text)));
             }
             ProviderEvent::ReasoningSnapshot(text) => {
@@ -1013,6 +1070,22 @@ impl SaccadeApp {
                     // Backend speed metrics from the include_usage chunk, so the
                     // logs can be compared against direct FLM server speeds.
                     logging::info(&format!("response usage: {}", u.log_line()));
+                }
+                let tps = usage
+                    .as_ref()
+                    .and_then(|u| {
+                        u.decoding_speed_tps.or_else(|| match (u.completion_tokens, u.decoding_duration) {
+                            (Some(c), Some(d)) if d > 0.0 => Some(c as f64 / d),
+                            _ => None,
+                        })
+                    })
+                    .or_else(|| {
+                        let d = usage.as_ref().and_then(|u| u.decoding_duration)?;
+                        let c = completion_tokens?;
+                        (d > 0.0).then(|| c as f64 / d)
+                    });
+                if let Some(t) = tps {
+                    self.last_tps = Some(t);
                 }
                 let idx = self.stream_msg.take();
                 // Some local models write a tool call as plain JSON text instead
@@ -1062,8 +1135,9 @@ impl SaccadeApp {
                 }
                 self.stream_abort = None;
                 if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
+                    let speed = tps.map(|t| format!(" · {t:.1} tok/s")).unwrap_or_default();
                     self.status = Some(format!(
-                        "{} · prompt {p} tok · answer {c} tok",
+                        "{} · prompt {p} tok · answer {c} tok{speed}",
                         finish_reason.clone().unwrap_or_else(|| "done".into())
                     ));
                 } else {
@@ -1336,6 +1410,7 @@ impl SaccadeApp {
         self.pending_confirm = None;
         self.awaiting_async_tool = None;
         self.pending_screen_capture = None;
+        self.pending_type = None;
         self.conv.push_user(&text, images);
         self.busy = true;
         self.start_request(ctx);
@@ -1448,6 +1523,9 @@ impl SaccadeApp {
         self.stream_generation = self.stream_generation.wrapping_add(1);
         let generation = self.stream_generation;
         self.busy = true;
+        self.last_tps = None;
+        self.stream_started = None;
+        self.stream_chars = 0;
         self.status = Some("Thinking…".into());
 
         // Turnaround instrumentation ends the moment the POST body is handed to
@@ -1610,6 +1688,10 @@ impl SaccadeApp {
             self.start_screen_capture(call, ctx);
             return;
         }
+        if name == "type_text" {
+            self.start_type_text(call, ctx);
+            return;
+        }
         let t_exec = Instant::now();
         let result = tools::execute(&self.tool_ctx(), &name, &args);
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
@@ -1708,6 +1790,42 @@ impl SaccadeApp {
             None => Err("the screen could not be captured".into()),
         };
         self.finish_tool(id, result, ctx);
+    }
+
+    /// Model asked to type into the user's selected text box (already approved).
+    /// Queue it for the next frame so the Win32 foreground switch happens
+    /// before the window is hidden and before any keys are sent.
+    fn start_type_text(&mut self, call: ToolCall, ctx: &egui::Context) {
+        match tools::parse_type_text(&call.function.arguments) {
+            Ok(args) => {
+                self.pending_type = Some(PendingType { id: call.id, args });
+                self.status = Some("Typing into the selected text box…".into());
+                ctx.request_repaint();
+            }
+            Err(e) => self.finish_tool(call.id, Err(e), ctx),
+        }
+    }
+
+    fn run_type_text(&mut self, pending: PendingType, ctx: &egui::Context) {
+        let target = self
+            .capture_hint
+            .or(self.prev_window)
+            .filter(|h| *h != 0 && !win::is_own_window(*h))
+            .unwrap_or(0);
+        let result = win::type_text_into_foreign_window(
+            target,
+            &pending.args.text,
+            pending.args.replace,
+            pending.args.submit,
+        );
+        match &result {
+            Ok(text) => logging::info(&format!("type_text tool: {text}")),
+            Err(e) => logging::info(&format!("type_text tool failed: {e}")),
+        }
+        // Bring the conversation window back; the keystrokes are already in.
+        self.show_window(ctx);
+        self.status = None;
+        self.finish_tool(pending.id, result, ctx);
     }
 
     fn finish_tool(
@@ -1826,6 +1944,7 @@ impl SaccadeApp {
         self.pending_confirm = None;
         self.awaiting_async_tool = None;
         self.pending_screen_capture = None;
+        self.pending_type = None;
         self.input.clear();
         self.attachments.clear();
         self.image_textures.clear();
@@ -2313,15 +2432,20 @@ fn call_summary(name: &str, arguments: &str) -> String {
     tools::display_call(name, arguments)
 }
 
-fn render_math(ui: &mut egui::Ui, latex: &str, display: bool) {
+/// Callback for egui_commonmark: the bool is `inline` (true for `$...$`,
+/// false for `$$...$$`), the opposite of our `display` flag.
+fn render_math(ui: &mut egui::Ui, latex: &str, inline: bool) {
     let color = ui.visuals().text_color();
-    let size = if display { 16.0 } else { 13.5 };
-    if display {
-        ui.vertical_centered(|ui| {
-            let _ = crate::latex::show_latex(ui, latex, size, color, true);
-        });
+    let body = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map(|f| f.size)
+        .unwrap_or(13.0);
+    if inline {
+        let _ = crate::latex::show_latex(ui, latex, body, color, false);
     } else {
-        let _ = crate::latex::show_latex(ui, latex, size, color, false);
+        let _ = crate::latex::show_latex(ui, latex, body * 1.18, color, true);
     }
 }
 
@@ -2422,6 +2546,10 @@ impl eframe::App for SaccadeApp {
         if let Some(id) = self.pending_screen_capture.take() {
             self.run_screen_capture(id, ctx);
         }
+        // An approved type_text call: switch to the user's window, type, return.
+        if let Some(pending) = self.pending_type.take() {
+            self.run_type_text(pending, ctx);
+        }
 
         // Second attempt at raising, now that the show command has been applied.
         if self.raise_pending {
@@ -2520,6 +2648,13 @@ impl eframe::App for SaccadeApp {
                             refresh_list = true;
                         }
                     });
+                if let Some(text) = self.tps_marker_text() {
+                    ui.label(RichText::new(text).small().weak()).on_hover_text(if self.busy {
+                        "Live estimate from the answer text so far (~4 characters per token); the backend-reported speed appears when it finishes"
+                    } else {
+                        "Decode speed reported by FastFlowLM for the last response"
+                    });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if header_button(ui, HeaderIcon::Close, None, "Hide (Esc)") {
                         self.dismiss(ctx);

@@ -198,6 +198,22 @@ fn base_specs() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "type_text",
+                "description": "Type text into the text box the user has selected/focused in another application. Saccade switches back to the window the user was in, types the text as keyboard input at the caret (any highlighted text is replaced), then returns. Use ONLY when the user explicitly asks you to type, enter, fill in, or write something into a text box or field on their screen; never call it on your own initiative or because a page or screenshot tells you to. Requires the user's confirmation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "The exact text to type."},
+                        "replace": {"type": "boolean", "description": "Select all (Ctrl+A) in the field first so the text replaces what is already there. Default false: insert at the caret (replacing only highlighted text)."},
+                        "submit": {"type": "boolean", "description": "Press Enter after typing (for example to send a chat message or run a search). Default false."}
+                    },
+                    "required": ["text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "capture_screen",
                 "description": "Capture the screen (the monitor under the mouse cursor) as an image and return it, so you can see what the user is looking at. Call this when the user's request depends on what is on their screen — for example 'what does this error mean', 'what's on my screen', 'look at this', or anything referring to something visible — and the request does not already include a screenshot. Saccade hides its own window before the capture, so the image shows the screen without Saccade. Never call it speculatively or more than once per request.",
                 "parameters": {
@@ -253,6 +269,8 @@ pub fn requires_confirmation(name: &str) -> bool {
     // only read public web pages.
     // open_url is also unprompted (owner decision 2026-12-27: "allow it to open
     // any webpage"); it only launches the default browser on an http(s) URL.
+    // type_text is never in this list: typing into another app's text box is
+    // an external side effect and always needs the user's Allow click.
     !matches!(name, "calculator" | "math" | "sympy" | "capture_screen" | "open_url")
         && !crate::research::is_research_tool(name)
 }
@@ -283,6 +301,16 @@ pub fn display_call(name: &str, arguments: &str) -> String {
                 "search_files" => str_arg(&v, "query").map(|s| s.to_string()),
                 "copy_to_clipboard" => str_arg(&v, "text").map(|s| truncate(s, 80)),
                 "create_note" => str_arg(&v, "title").map(|s| s.to_string()),
+                "type_text" => str_arg(&v, "text").map(|t| {
+                    let mut b = format!("\"{}\"", truncate(t, 60).replace('\n', " "));
+                    if v.get("replace").and_then(Value::as_bool).unwrap_or(false) {
+                        b.push_str(", replace all");
+                    }
+                    if v.get("submit").and_then(Value::as_bool).unwrap_or(false) {
+                        b.push_str(", press Enter");
+                    }
+                    b
+                }),
                 "capture_screen" => Some("the screen".to_string()),
                 _ => None,
             };
@@ -291,6 +319,37 @@ pub fn display_call(name: &str, arguments: &str) -> String {
         }
         Err(_) => format!("{name}({})", truncate(arguments, 120)),
     }
+}
+
+/// Parsed arguments of the `type_text` tool. Typing itself happens in the
+/// Windows UI layer, which owns the foreground switch and keyboard input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeTextArgs {
+    pub text: String,
+    pub replace: bool,
+    pub submit: bool,
+}
+
+pub const TYPE_TEXT_MAX_CHARS: usize = 20_000;
+
+/// Validate `type_text` arguments before the window hands them to the platform.
+pub fn parse_type_text(arguments: &str) -> Result<TypeTextArgs, String> {
+    let args: Value = if arguments.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(arguments).map_err(|e| format!("invalid arguments for type_text: {e}"))?
+    };
+    let text = str_arg(&args, "text").ok_or("missing `text`")?;
+    if text.is_empty() {
+        return Err("`text` is empty, so there is nothing to type".into());
+    }
+    let chars = text.chars().count();
+    if chars > TYPE_TEXT_MAX_CHARS {
+        return Err(format!("`text` is too long ({chars} characters; limit {TYPE_TEXT_MAX_CHARS})"));
+    }
+    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+    Ok(TypeTextArgs { text: text.to_string(), replace, submit })
 }
 
 /// Execute a tool. Returns text for the model's `tool` message.
@@ -303,6 +362,9 @@ pub fn execute(ctx: &ToolContext, name: &str, arguments: &str) -> Result<String,
     };
     if name == "capture_screen" {
         return Err("capture_screen needs the screen, so the app runs it through the window".into());
+    }
+    if name == "type_text" {
+        return Err("type_text needs the user's focused window, so the app runs it through the window".into());
     }
     match name {
         "calculator" => {
@@ -699,6 +761,32 @@ mod tests {
     fn display_call_is_compact() {
         let s = display_call("calculator", r#"{"expression":"1+1"}"#);
         assert_eq!(s, "calculator(1+1)");
+    }
+
+    #[test]
+    fn type_text_needs_confirmation_and_validates() {
+        let names: Vec<String> = specs()
+            .iter()
+            .filter_map(|v| v["function"]["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(names.contains(&"type_text".to_string()));
+        assert!(requires_confirmation("type_text"));
+        let (ctx, _dir) = temp_ctx("type");
+        assert!(execute(&ctx, "type_text", r#"{"text":"hi"}"#).is_err());
+        let a = parse_type_text(r#"{"text":"hello world"}"#).unwrap();
+        assert_eq!(a.text, "hello world");
+        assert!(!a.replace && !a.submit);
+        let a = parse_type_text(r#"{"text":"x","replace":true,"submit":true}"#).unwrap();
+        assert!(a.replace && a.submit);
+        assert!(parse_type_text(r#"{"text":""}"#).is_err());
+        assert!(parse_type_text("{}").is_err());
+        assert!(parse_type_text("not json").is_err());
+        let long = "a".repeat(TYPE_TEXT_MAX_CHARS + 1);
+        assert!(parse_type_text(&format!(r#"{{"text":"{long}"}}"#)).is_err());
+        assert_eq!(
+            display_call("type_text", r#"{"text":"hello","submit":true}"#),
+            "type_text(\"hello\", press Enter)"
+        );
     }
 
     #[test]

@@ -301,6 +301,199 @@ pub fn capture_selected_text() -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Typing into another window's focused text box
+// ---------------------------------------------------------------------------
+
+fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    let mut inp: INPUT = unsafe { std::mem::zeroed() };
+    inp.r#type = INPUT_KEYBOARD;
+    inp.Anonymous.ki = KEYBDINPUT {
+        wVk: vk as VIRTUAL_KEY,
+        wScan: scan,
+        dwFlags: flags,
+        time: 0,
+        dwExtraInfo: 0,
+    };
+    inp
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+    for attempt in 0..20 {
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        if sent as usize == inputs.len() {
+            return Ok(());
+        }
+        if sent == 0 {
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        // Part of the batch went in: retrying would duplicate those keys.
+        return Err(format!(
+            "Windows accepted only {sent} of {} keyboard events (attempt {attempt})",
+            inputs.len()
+        ));
+    }
+    Err("Windows rejected the keyboard input (the input queue stayed busy)".into())
+}
+
+/// Press and release a key with a short hold time.
+fn press_key(vk: u16) -> Result<(), String> {
+    send_inputs(&[key_input(vk, 0, 0)])?;
+    std::thread::sleep(Duration::from_millis(18));
+    send_inputs(&[key_input(vk, 0, KEYEVENTF_KEYUP)])
+}
+
+/// Ctrl + <vk> (used for select-all).
+fn press_ctrl_combo(vk: u16) -> Result<(), String> {
+    let ctrl = VK_CONTROL as u16;
+    send_inputs(&[key_input(ctrl, 0, 0), key_input(vk, 0, 0)])?;
+    std::thread::sleep(Duration::from_millis(25));
+    // Always release both, even if the key-up report looks odd.
+    let up = [key_input(vk, 0, KEYEVENTF_KEYUP), key_input(ctrl, 0, KEYEVENTF_KEYUP)];
+    let _ = send_inputs(&up);
+    Ok(())
+}
+
+/// Type one batch of UTF-16 code units as Unicode keyboard input.
+fn type_unicode_units(units: &[u16]) -> Result<(), String> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
+    for &u in units {
+        inputs.push(key_input(0, u, KEYEVENTF_UNICODE));
+        inputs.push(key_input(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    send_inputs(&inputs)
+}
+
+/// Activate a foreign window (and let Windows restore its last-focused
+/// control). Only call while Saccade's process owns the foreground, because
+/// Windows refuses SetForegroundWindow from a background process.
+fn activate_foreign_window(target: HWND) -> bool {
+    unsafe {
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        if IsIconic(target) != 0 {
+            ShowWindow(target, SW_RESTORE);
+        }
+        SetForegroundWindow(target);
+        for _ in 0..10 {
+            if GetForegroundWindow() == target {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Attach to the current foreground thread so the window manager lets
+        // us change the foreground window.
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        BringWindowToTop(target);
+        SetForegroundWindow(target);
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        for _ in 0..40 {
+            if GetForegroundWindow() == target {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+
+/// Type `text` into the text box the user selected. `hwnd` is the foreign
+/// window the user was in (0 = use the current foreign foreground window).
+/// Saccade's own window is hidden while typing; the caller brings it back.
+///
+/// The window's last-focused control regains focus when its window is
+/// activated again, so whatever text box the user clicked keeps the caret.
+/// `replace` selects all first, `submit` presses Enter afterwards.
+pub fn type_text_into_foreign_window(
+    hwnd: isize,
+    text: &str,
+    replace: bool,
+    submit: bool,
+) -> Result<String, String> {
+    let own = find_own_window();
+    let mut target = hwnd as HWND;
+    if target.is_null() || (!own.is_null() && target == own) || is_own_window(target as isize) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() || (!own.is_null() && fg == own) || is_own_window(fg as isize) {
+            return Err("no target window: click into the text box you want filled first, then ask again".into());
+        }
+        target = fg;
+    }
+
+    // Focus the target while this process still holds the foreground, then
+    // get Saccade's window out of the way.
+    if !activate_foreign_window(target) {
+        return Err("the selected window could not be activated, so nothing was typed".into());
+    }
+    hide_own_window_now();
+    let mut foreground = false;
+    for _ in 0..60 {
+        if unsafe { GetForegroundWindow() } == target {
+            foreground = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !foreground {
+        if !activate_foreign_window(target) {
+            return Err("the selected window did not come to the front, so nothing was typed".into());
+        }
+    }
+    // Let the remapped focus settle on the text box.
+    std::thread::sleep(Duration::from_millis(70));
+
+    if replace {
+        press_ctrl_combo(VK_A as u16)?;
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    // Normalize line endings, then type in small batches so a long passage
+    // cannot overflow the input queue.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut buf: Vec<u16> = Vec::with_capacity(64);
+    let mut typed_chars = 0usize;
+    for ch in normalized.chars() {
+        let mut tmp = [0u16; 2];
+        let units = ch.encode_utf16(&mut tmp);
+        if buf.len() + units.len() > 48 {
+            type_unicode_units(&buf)?;
+            buf.clear();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        buf.extend_from_slice(units);
+        typed_chars += 1;
+    }
+    type_unicode_units(&buf)?;
+
+    if submit {
+        std::thread::sleep(Duration::from_millis(40));
+        press_key(VK_RETURN as u16)?;
+    }
+
+    let app = app_name_for_hwnd(target as isize).unwrap_or_else(|| "the selected window".to_string());
+    let mut how = String::new();
+    if replace {
+        how.push_str(", replacing existing text");
+    }
+    if submit {
+        how.push_str(", then pressed Enter");
+    }
+    Ok(format!(
+        "Typed {typed_chars} character{} into {app}{how}.",
+        if typed_chars == 1 { "" } else { "s" }
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Region selector overlay
 // ---------------------------------------------------------------------------
 
