@@ -82,6 +82,11 @@ pub struct TurnTiming {
     pub other_ns: u64,
     /// True when the escalation address was already resolved (no DNS).
     pub dns_cached: bool,
+    /// Model id used for this request (attribution only, no effect on timing).
+    pub routed_model: String,
+    /// Thinking / reasoning field actually sent (`think=false`, `effort=high`)
+    /// or `None` when no such field was serialized.
+    pub think: Option<String>,
 }
 
 impl TurnTiming {
@@ -104,9 +109,13 @@ impl TurnTiming {
     /// `perf turn: path=... harness_us=... schema_us=... serialize_us=... dns_cached=... warn=...`
     pub fn log_line(&self, path: TurnPath) -> String {
         let warn = if self.over_budget(path) { "budget_exceeded" } else { "none" };
+        let model = if self.routed_model.trim().is_empty() { "-" } else { self.routed_model.trim() };
+        let think = self.think.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("none");
         format!(
-            "perf turn: path={} harness_us={} schema_us={} serialize_us={} dns_cached={} warn={warn}",
+            "perf turn: path={} model={} think={} harness_us={} schema_us={} serialize_us={} dns_cached={} warn={warn}",
             path.as_str(),
+            model,
+            think,
             self.total_ns() / NS_PER_US,
             self.schema_ns / NS_PER_US,
             self.serialize_ns / NS_PER_US,
@@ -190,13 +199,13 @@ mod tests {
         assert!(over.over_budget(TurnPath::Primary));
         assert_eq!(
             over.log_line(TurnPath::Primary),
-            format!("perf turn: path=primary harness_us={} schema_us=0 serialize_us={} dns_cached=true warn=budget_exceeded", over.total_ns() / NS_PER_US, over.serialize_ns / NS_PER_US)
+            format!("perf turn: path=primary model=- think=none harness_us={} schema_us=0 serialize_us={} dns_cached=true warn=budget_exceeded", over.total_ns() / NS_PER_US, over.serialize_ns / NS_PER_US)
         );
         // The same total is still under the escalation ceiling only if it fits.
         let small = TurnTiming { schema_ns: 5_000, serialize_ns: 400_000, state_ns: 50_000, dns_cached: false, ..Default::default() };
         assert_eq!(
             small.log_line(TurnPath::Escalation),
-            "perf turn: path=escalation harness_us=455 schema_us=5 serialize_us=400 dns_cached=false warn=none"
+            "perf turn: path=escalation model=- think=none harness_us=455 schema_us=5 serialize_us=400 dns_cached=false warn=none"
         );
         assert_eq!(small.log_line(TurnPath::FastFallback).split("warn=").nth(1), Some("none"));
     }
@@ -206,6 +215,20 @@ mod tests {
         let t = TurnTiming { schema_ns: SCHEMA_ATTACH_NS + 1, dns_cached: true, ..Default::default() };
         assert!(t.over_budget(TurnPath::Escalation));
         assert!(t.log_line(TurnPath::Primary).ends_with("warn=budget_exceeded"));
+    }
+
+    #[test]
+    fn log_line_carries_model_and_think_without_changing_budgets() {
+        let t = TurnTiming {
+            routed_model: "model-x".into(),
+            think: Some("think=false".into()),
+            dns_cached: true,
+            ..Default::default()
+        };
+        let line = t.log_line(TurnPath::Primary);
+        assert!(line.starts_with("perf turn: path=primary model=model-x think=think=false "), "{line}");
+        assert!(line.ends_with("warn=none"), "{line}");
+        assert!(!t.over_budget(TurnPath::Primary));
     }
 
     #[test]

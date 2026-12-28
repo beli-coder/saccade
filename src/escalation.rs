@@ -794,6 +794,8 @@ pub enum EscEvent {
         cached_tokens: Option<u64>,
         ttft_ms: Option<f64>,
         total_ms: f64,
+        /// Model id reported by the backend's response/SSE `model` field.
+        response_model: Option<String>,
     },
     Error {
         kind: EscErrorKind,
@@ -1009,6 +1011,7 @@ impl EscalationStream {
             cached_tokens: self.state.usage().cached_tokens,
             ttft_ms: None,
             total_ms: 0.0,
+            response_model: self.state.response_model().map(|s| s.to_string()),
         });
     }
 }

@@ -78,6 +78,10 @@ pub struct ChatMessage {
     /// sense (truncated or failed escalation).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retryable: bool,
+    /// Compact compute/routing attribution for assistant turns (optional so
+    /// history written by older versions still loads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::trace::RoutingTrace>,
 }
 
 impl ChatMessage {
@@ -93,6 +97,7 @@ impl ChatMessage {
             source: None,
             notice: None,
             retryable: false,
+            trace: None,
         }
     }
 
@@ -108,6 +113,7 @@ impl ChatMessage {
             source: None,
             notice: None,
             retryable: false,
+            trace: None,
         }
     }
 
@@ -123,6 +129,7 @@ impl ChatMessage {
             source: None,
             notice: None,
             retryable: false,
+            trace: None,
         }
     }
 

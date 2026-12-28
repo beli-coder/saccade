@@ -2071,6 +2071,20 @@ mod tests {
         b.thinking_override = Some(false);
         let (p, on_v, off_v, on) = b.thinking_request(false);
         assert_eq!((p.as_str(), on_v.as_str(), off_v.as_str(), on), ("think", "true", "false", false));
+        // And the serialized request really contains that toggle.
+        let params = crate::provider::ChatParams {
+            model: "m".into(),
+            temperature: 0.0,
+            max_tokens: 64,
+            reasoning_param: p,
+            reasoning_on_value: on_v,
+            reasoning_off_value: off_v,
+            reasoning: on,
+            tools: false,
+            image_max_tokens: 0,
+        };
+        let tpl = crate::fastpath::RequestTemplate::new(&params, "sys", None);
+        assert!(tpl.body_fields_summary().contains("think=false"), "{}", tpl.body_fields_summary());
         b.thinking_override = Some(true);
         let (_, _, _, on) = b.thinking_request(false);
         assert!(on);

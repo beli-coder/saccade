@@ -102,6 +102,9 @@ pub enum ProviderEvent {
         /// FLM timing/KV figures from the usage chunk (present when the
         /// backend sends `stream_options.include_usage`).
         usage: Option<UsageMetrics>,
+        /// Model id reported by the backend's response/SSE `model` field, if
+        /// the endpoint sends one. Used only for attribution/display.
+        response_model: Option<String>,
     },
     Error { message: String },
 }
@@ -129,6 +132,8 @@ pub struct StreamState {
     pub done: bool,
     /// Backend-reported error message, if any.
     pub error: Option<String>,
+    /// First non-empty top-level `model` id seen in an SSE payload.
+    response_model: Option<String>,
 }
 
 impl StreamState {
@@ -154,6 +159,11 @@ impl StreamState {
             // Partial JSON (still being reassembled) or a keep-alive line.
             return out;
         };
+        if let Some(m) = v.get("model").and_then(|m| m.as_str()).map(str::trim).filter(|m| !m.is_empty()) {
+            if self.response_model.is_none() {
+                self.response_model = Some(m.to_string());
+            }
+        }
         if let Some(err) = v.get("error") {
             let msg = err
                 .get("message")
@@ -296,6 +306,11 @@ impl StreamState {
 
     pub fn usage(&self) -> &UsageMetrics {
         &self.usage
+    }
+
+    /// Model id reported by the backend in the response payload, if any.
+    pub fn response_model(&self) -> Option<&str> {
+        self.response_model.as_deref()
     }
 
     /// True when the stream reached a terminal state (`[DONE]`, error, or a
@@ -549,6 +564,7 @@ impl Provider {
             prompt_tokens: state.prompt_tokens,
             completion_tokens: state.completion_tokens,
             usage,
+            response_model: state.response_model.clone(),
         });
     }
 }

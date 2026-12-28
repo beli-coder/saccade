@@ -32,6 +32,7 @@ pub mod sse;
 pub mod store;
 pub mod stream;
 pub mod tools;
+pub mod trace;
 pub mod update;
 
 #[cfg(windows)]

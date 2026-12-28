@@ -33,6 +33,7 @@ use crate::secrets;
 use crate::store::ConversationStore;
 use crate::stream::{TextUpdate, apply as apply_text_update};
 use crate::tools::{self, ToolContext};
+use crate::trace::{self, GateTrace, RoutingTrace};
 use crate::{flm, update};
 
 /// Key under which the optional local-endpoint bearer token is stored.
@@ -532,6 +533,8 @@ struct LocalRoute {
     suppress_escalate_tool: bool,
     /// Inline notice attached to the assistant placeholder.
     notice: Option<String>,
+    /// Log-safe reason when this is a fallback to primary (breaker/offline/error).
+    fallback_reason: Option<String>,
 }
 
 impl LocalRoute {
@@ -663,6 +666,12 @@ struct SaccadeApp {
     tier_upgrades_used: u32,
     /// Escalations used in the current user turn.
     escalations_used: u32,
+    /// Gate evaluation (or skip reason) for the current user turn; copied onto
+    /// each assistant message trace in that turn.
+    turn_gate: Option<GateTrace>,
+    /// Hop chain accumulated during the current user turn (retries, tier
+    /// upgrades, escalation, fallbacks, return_to_primary).
+    turn_hops: Vec<String>,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -853,6 +862,8 @@ impl SaccadeApp {
             breaker_ui_rx: None,
             tier_upgrades_used: 0,
             escalations_used: 0,
+            turn_gate: None,
+            turn_hops: Vec::new(),
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
@@ -999,6 +1010,11 @@ impl SaccadeApp {
         }
         self.decision_cache = cache;
         logging::info(&decision::log_gate(&report));
+        self.turn_gate = Some(trace::gate_from_report(
+            &self.config.routing.decision,
+            &self.config.backends.escalation,
+            &report,
+        ));
         let tier = report.result.tool_tier.unwrap_or(ToolTier::Full);
         match report.action {
             GateAction::Escalate => {
@@ -1385,6 +1401,61 @@ impl SaccadeApp {
         }
     }
 
+    /// Record one routing hop for the current user turn (short, log-safe).
+    fn push_turn_hop(&mut self, hop: impl Into<String>) {
+        if self.turn_hops.len() < 24 {
+            self.turn_hops.push(hop.into());
+        }
+    }
+
+    /// Mark the current turn's gate as skipped with an explicit reason.
+    fn set_gate_skipped(&mut self, reason: &str) {
+        let model = config::decision_label(&self.config.routing.decision);
+        self.turn_gate = Some(trace::gate_skipped(reason, &model));
+    }
+
+    /// Build a fresh compact trace for a request about to be dispatched. Gate
+    /// evaluation and prior hops for this user turn are copied in; all other
+    /// fields are filled as events arrive.
+    fn new_request_trace(&self, role: &str, label: &str, model: &str) -> RoutingTrace {
+        let mut t = RoutingTrace::new(role, label, model);
+        t.hops = self.turn_hops.clone();
+        for h in &self.turn_hops {
+            t.push_event(format!("hop: {h}"));
+        }
+        if let Some(g) = &self.turn_gate {
+            t.record_gate(g.clone());
+        }
+        t
+    }
+
+    /// Attach response-model / timing facts to the message's trace and write
+    /// the structured `routing trace:` log line (no prompts, no secrets).
+    fn finalize_message_trace(
+        &mut self,
+        idx: Option<usize>,
+        response_model: Option<String>,
+        ttft_ms: Option<u64>,
+        total_ms: Option<u64>,
+    ) {
+        let now_total = self.send_started.map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        let Some(i) = idx else { return };
+        let Some(m) = self.conv.messages.get_mut(i) else { return };
+        let Some(t) = m.trace.as_mut() else { return };
+        if let Some(rm) = response_model.filter(|s| !s.trim().is_empty()) {
+            t.response_model = Some(rm.trim().to_string());
+        }
+        if let Some(v) = ttft_ms {
+            t.ttft_ms = Some(v);
+        }
+        if let Some(v) = total_ms {
+            t.total_ms = Some(v);
+        } else if t.total_ms.is_none() {
+            t.total_ms = now_total;
+        }
+        logging::info(&t.log_line());
+    }
+
     /// Apply one text update to the streaming assistant message.
     ///
     /// There is exactly one authoritative message per generation (`stream_msg`),
@@ -1393,11 +1464,16 @@ impl SaccadeApp {
     fn apply_stream_text(&mut self, content: Option<TextUpdate>, reasoning: Option<TextUpdate>) {
         if !self.first_token_logged && (content.is_some() || reasoning.is_some()) {
             self.first_token_logged = true;
-            if let Some(t0) = self.send_started {
-                logging::info(&format!(
-                    "enter→first token: {} ms",
-                    t0.elapsed().as_millis()
-                ));
+            let ttft = self.send_started.map(|t0| t0.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            if let Some(ms) = ttft {
+                logging::info(&format!("enter→first token: {ms} ms"));
+            }
+            if let Some(i) = self.stream_msg {
+                if let Some(t) = self.conv.messages.get_mut(i).and_then(|m| m.trace.as_mut()) {
+                    if t.ttft_ms.is_none() {
+                        t.ttft_ms = ttft;
+                    }
+                }
             }
         }
         if self.stream_msg.is_none() {
@@ -1465,6 +1541,7 @@ impl SaccadeApp {
                 prompt_tokens,
                 completion_tokens,
                 usage,
+                response_model,
             } => {
                 logging::info(&format!(
                     "request finish: finish_reason={} completion_tokens={} prompt_tokens={} max_tokens={} tool_calls={}",
@@ -1595,6 +1672,12 @@ impl SaccadeApp {
                                 max_up,
                                 if why.is_empty() { "-" } else { why.as_str() }
                             ));
+                            self.push_turn_hop(format!(
+                                "primary({}) → primary({}) (reason=request_more_tools:{})",
+                                cur.as_str(),
+                                want.as_str(),
+                                if why.is_empty() { "-".to_string() } else { trace::safe_token(&why) }
+                            ));
                             if let Route::Local(lr) = &mut self.route {
                                 lr.tier = want;
                             }
@@ -1643,6 +1726,7 @@ impl SaccadeApp {
                     }
                     EscalationIntercept::Ignored | EscalationIntercept::None => {}
                 }
+                self.finalize_message_trace(idx, response_model, None, None);
                 if let Some(idx) = idx {
                     if let Some(m) = self.conv.messages.get_mut(idx) {
                         if !tool_calls.is_empty() {
@@ -1734,6 +1818,7 @@ impl SaccadeApp {
                 cached_tokens,
                 ttft_ms,
                 total_ms,
+                response_model,
             } => {
                 let idx = self.stream_msg.take();
                 // Reversible routing: the escalated model can hand the turn back
@@ -1766,6 +1851,10 @@ impl SaccadeApp {
                             b.record_success(ttft_ms.unwrap_or(total_ms).min(u32::MAX as f64) as u32);
                         }
                         logging::info(&escalation::log_trigger("return_to_primary", &reason, false));
+                        self.push_turn_hop(format!(
+                            "escalation → primary (reason=return_to_primary:{})",
+                            trace::safe_token(&reason)
+                        ));
                         self.route = Route::Local(LocalRoute::normal());
                         self.start_request(ctx);
                         return;
@@ -1781,6 +1870,12 @@ impl SaccadeApp {
                         true,
                     );
                 }
+                self.finalize_message_trace(
+                    idx,
+                    response_model,
+                    ttft_ms.map(|v| v.max(0.0).round() as u64),
+                    Some(total_ms.max(0.0).round() as u64),
+                );
                 let content = idx
                     .and_then(|i| self.conv.messages.get(i))
                     .map(|m| m.content.clone())
@@ -1924,8 +2019,13 @@ impl SaccadeApp {
                     tier: ToolTier::Full,
                     suppress_escalate_tool: true,
                     notice: Some(escalation::offline_notice(&esc_label, &kind_name, &primary_label)),
+                    fallback_reason: Some(kind_name.to_string()),
                     ..LocalRoute::normal()
                 });
+                self.push_turn_hop(format!(
+                    "escalation → primary (fallback reason={})",
+                    trace::safe_token(&kind_name)
+                ));
                 self.start_request(ctx);
                 let ms = failover_started.elapsed().as_secs_f64() * 1000.0;
                 if ms > 50.0 {
@@ -1970,12 +2070,16 @@ impl SaccadeApp {
     ) {
         let esc_label = config::escalation_label(cfg);
         let notice = escalation::failure_notice(&esc_label, EscErrorKind::Unreachable);
+        let mut tr = self.new_request_trace("escalation", &esc_label, &cfg.model);
+        tr.fallback_reason = Some(trace::safe_token(reason));
+        tr.push_event(format!("not dispatched: {}", trace::safe_token(reason)));
         let idx = self.conv.push(ChatMessage::assistant(""));
         {
             let m = &mut self.conv.messages[idx];
             m.source = Some(esc_label.clone());
             m.notice = Some(format!("{notice} — press Retry on {esc_label}"));
             m.retryable = true;
+            m.trace = Some(tr);
         }
         self.status = Some(notice);
         self.error = Some(format!("{esc_label} offline ({reason})"));
@@ -2215,6 +2319,8 @@ impl SaccadeApp {
         self.escalation_manual_probe = false;
         self.tier_upgrades_used = 0;
         self.escalations_used = 0;
+        self.turn_gate = None;
+        self.turn_hops.clear();
         self.route = Route::Local(LocalRoute::normal());
         self.last_activity = Instant::now();
         if self.send_started.is_none() {
@@ -2240,11 +2346,13 @@ impl SaccadeApp {
         let esc = self.config.backends.escalation.clone();
         let dec = self.config.routing.decision.clone();
         if !esc.enabled {
+            self.set_gate_skipped("disabled");
             self.route = Route::Local(LocalRoute::normal());
             self.start_request(ctx);
             return;
         }
         if escalation::next_turn_route(&self.conv.escalation, &esc) == escalation::TurnRoute::Escalated {
+            self.set_gate_skipped("sticky_escalation");
             self.begin_escalation("auto", "sticky");
             self.start_request(ctx);
             return;
@@ -2253,6 +2361,7 @@ impl SaccadeApp {
         if dec.enabled {
             if breaker_open {
                 // Gate skipped: breaker is open, dispatch straight to primary.
+                self.set_gate_skipped("breaker_open");
                 logging::info(&format!(
                     "decision gate: model={} latency_ms=0 needs_escalation=- tool_tier=full full_prob=- initial_effort=none images=0 action=breaker_skip err=none",
                     config::decision_label(&dec)
@@ -2269,6 +2378,7 @@ impl SaccadeApp {
             return;
         }
         // No gate: classic front end with the escalation escape hatch attached.
+        self.set_gate_skipped("disabled");
         self.route = Route::Local(LocalRoute::normal());
         self.start_request(ctx);
     }
@@ -2315,8 +2425,13 @@ impl SaccadeApp {
                         tier: ToolTier::Full,
                         suppress_escalate_tool: true,
                         notice: Some(escalation::offline_notice(&esc_label, &reason_t, &primary_label)),
+                        fallback_reason: Some(reason_t.clone()),
                         ..LocalRoute::normal()
                     });
+                    self.push_turn_hop(format!(
+                        "escalation → primary (fallback reason={})",
+                        trace::safe_token(&reason_t)
+                    ));
                     self.start_local_request(ctx);
                 } else {
                     self.escalation_is_probe = false;
@@ -2405,6 +2520,22 @@ impl SaccadeApp {
             images_sent,
             pl.current_date.as_deref(),
         ));
+        let esc_tool_names: Vec<String> = pl
+            .payload
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .map(|a| trace::tool_names_from_specs(a))
+            .unwrap_or_default();
+        let mut tr = self.new_request_trace("escalation", &esc_label, &cfg.model);
+        tr.effort = if effort.trim().is_empty() { None } else { Some(effort.clone()) };
+        tr.record_tools(if tools_enabled { Some("full") } else { None }, &esc_tool_names);
+        tr.push_event(trace::outbound_summary_json(
+            pl.payload
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]),
+        ));
         // Reuse the placeholder when there is an empty one; otherwise add one.
         let reuse = matches!(
             self.stream_msg,
@@ -2422,6 +2553,7 @@ impl SaccadeApp {
             m.tool_calls.clear();
             m.source = Some(esc_label.clone());
             m.retryable = false;
+            m.trace = Some(tr.clone());
             m.notice = if pl.images_stripped > 0 {
                 Some(format!(
                     "Vision escalation is disabled: {} image(s) were not sent to {}.",
@@ -2435,9 +2567,21 @@ impl SaccadeApp {
         // Harness overhead for an escalated turn: everything on the UI thread
         // between entering this function and handing the POST to the runtime.
         let esc_elapsed = t_esc_build.elapsed().as_nanos() as u64;
+        let eff_param = cfg
+            .reasoning_effort_param
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("effort");
         let esc_timing = TurnTiming {
             other_ns: esc_elapsed,
             dns_cached: true,
+            routed_model: cfg.model.clone(),
+            think: if effort.trim().is_empty() {
+                None
+            } else {
+                Some(format!("{eff_param}={}", effort.trim()))
+            },
             ..Default::default()
         };
         esc_timing.emit(TurnPath::Escalation);
@@ -2480,6 +2624,10 @@ impl SaccadeApp {
             source,
             reason,
             self.conv.escalation.sticky,
+        ));
+        self.push_turn_hop(format!(
+            "primary → escalation (reason={})",
+            trace::safe_token(&format!("{source}:{reason}"))
         ));
     }
 
@@ -2666,6 +2814,12 @@ impl SaccadeApp {
             .saturating_sub(timing.state_ns)
             .saturating_sub(timing.sanitize_ns);
         timing.dns_cached = true;
+        timing.routed_model = model.clone();
+        timing.think = if think_sent {
+            Some(format!("{think_param_s}={think_val}"))
+        } else {
+            None
+        };
         let turn_path = if lr.suppress_escalate_tool && lr.notice.is_some() {
             TurnPath::FastFallback
         } else {
@@ -2677,11 +2831,29 @@ impl SaccadeApp {
 
         // Placeholder for the streaming answer (added after the payload is built so
         // the empty message is never sent to the backend).
+        let primary_label = config::backend_label(&self.config.backends.primary);
+        let local_tool_names: Vec<String> = tool_specs
+            .as_deref()
+            .map(|specs| trace::tool_names_from_specs(specs.as_slice()))
+            .unwrap_or_default();
+        let mut tr = self.new_request_trace("primary", &primary_label, &model);
+        tr.think = if think_sent {
+            Some(format!("{think_param_s}={think_val}"))
+        } else {
+            None
+        };
+        tr.fallback_reason = lr.fallback_reason.clone();
+        tr.record_tools(
+            if tools_enabled { Some(lr.tier.as_str()) } else { None },
+            &local_tool_names,
+        );
+        tr.push_event(trace::outbound_summary(&trimmed));
         let idx = self.conv.push(ChatMessage::assistant(""));
         {
             let m = &mut self.conv.messages[idx];
             m.source = lr.tag.clone();
             m.notice = lr.notice.clone();
+            m.trace = Some(tr);
         }
         self.stream_msg = Some(idx);
         self.stream_generation = self.stream_generation.wrapping_add(1);
@@ -2833,6 +3005,8 @@ impl SaccadeApp {
         if self.busy {
             return;
         }
+        self.set_gate_skipped("manual_retry");
+        self.push_turn_hop("primary → primary(full) (reason=manual_retry)");
         self.route = Route::Local(LocalRoute {
             tier: ToolTier::Full,
             ..LocalRoute::normal()
@@ -2851,6 +3025,8 @@ impl SaccadeApp {
             return;
         }
         escalation::reset_session(&mut self.conv.escalation);
+        self.set_gate_skipped("manual_retry");
+        self.push_turn_hop("escalation → primary (reason=manual_retry)");
         self.escalation_attempted = true;
         self.fallback_attempted = true;
         self.route = Route::Local(LocalRoute {
@@ -2895,6 +3071,7 @@ impl SaccadeApp {
         self.escalation_overrides = overrides;
         self.escalation_manual_probe = true;
         self.escalations_used = 0;
+        self.set_gate_skipped("manual_retry");
         self.busy = true;
         self.begin_escalation(source, reason);
         self.start_request(ctx);
@@ -3279,6 +3456,8 @@ impl SaccadeApp {
         self.escalation_partial = false;
         self.escalation_overrides = None;
         self.escalation_turn = None;
+        self.turn_gate = None;
+        self.turn_hops.clear();
         self.focus_input = true;
     }
 
@@ -3971,6 +4150,41 @@ impl SaccadeApp {
                     _ => "Assistant".to_string(),
                 };
                 ui.label(RichText::new(heading).strong().small());
+                if let Some(t) = &msg.trace {
+                    let live = self.busy && self.stream_msg == Some(idx);
+                    let mut badge = t.badge();
+                    if live {
+                        badge.push_str(" · streaming…");
+                    }
+                    let color = if t.role.trim() == "escalation" {
+                        Color32::from_rgb(196, 160, 255)
+                    } else {
+                        Color32::from_rgb(170, 190, 210)
+                    };
+                    ui.label(RichText::new(badge).small().color(color));
+                    if let Some(g) = &t.gate {
+                        ui.label(
+                            RichText::new(trace::gate_summary(g))
+                                .small()
+                                .color(Color32::from_rgb(150, 170, 140)),
+                        );
+                    }
+                    let mut lines = t.timeline_lines();
+                    if let Some(g) = &t.gate {
+                        lines.extend(g.detail_lines());
+                    }
+                    egui::CollapsingHeader::new("Routing trace")
+                        .id_salt(("trace", idx))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.add(
+                                    egui::Label::new(RichText::new(line.as_str()).small().monospace())
+                                        .wrap(),
+                                );
+                            }
+                        });
+                }
                 let notice = msg.notice.clone();
                 if let Some(n) = notice.as_deref() {
                     ui.label(RichText::new(n).small().color(Color32::from_rgb(230, 180, 90)));
@@ -4415,7 +4629,12 @@ impl eframe::App for SaccadeApp {
                 && (self.conv.escalation.sticky || escalated_route)
             {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Escalated · {esc_label_hdr}")).small().strong());
+                    let marker = if self.conv.escalation.sticky {
+                        format!("Sticky escalation · {esc_label_hdr}")
+                    } else {
+                        format!("Escalated · {esc_label_hdr}")
+                    };
+                    ui.label(RichText::new(marker).small().strong());
                     if ui
                         .small_button(format!("Back to {primary_label}"))
                         .on_hover_text(format!(
