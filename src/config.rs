@@ -690,7 +690,7 @@ pub fn join_api_url(base_url: &str, path: &str) -> String {
         return base.to_string();
     }
     // The path may repeat the base's own path prefix (e.g. a base that ends in
-    // `.../v1/decision` with a `.../v1/decision/models` models path): append only
+    // `.../v1/systemone` with a `.../v1/systemone/models` models path): append only
     // the remainder.
     if let Some(idx) = base.find("://").map(|i| i + 3) {
         if let Some(slash) = base[idx..].find('/') {
@@ -1011,8 +1011,8 @@ impl Default for DecisionConfig {
             enabled: false,
             display_name: None,
             base_url: "http://127.0.0.1:8080".into(),
-            endpoint: "/v1/decision".into(),
-            models_endpoint: "/v1/decision/models".into(),
+            endpoint: "/v1/systemone".into(),
+            models_endpoint: "/v1/systemone/models".into(),
             model: String::new(),
             api_key_env: None,
             timeout_ms: 1500,
@@ -1920,8 +1920,8 @@ mod tests {
         assert_eq!(d.display_name, None);
         assert_eq!(d.model, "");
         assert_eq!(d.base_url, "http://127.0.0.1:8080");
-        assert_eq!(d.endpoint, "/v1/decision");
-        assert_eq!(d.models_endpoint, "/v1/decision/models");
+        assert_eq!(d.endpoint, "/v1/systemone");
+        assert_eq!(d.models_endpoint, "/v1/systemone/models");
         assert_eq!(d.timeout_ms, 1500);
         assert_eq!(d.escalate_threshold, 0.40);
         assert_eq!(d.full_tools_promote_prob, 0.30);
@@ -2006,21 +2006,21 @@ mod tests {
     #[test]
     fn url_join_never_doubles_prefixes() {
         let mut d = DecisionConfig::default();
-        assert_eq!(decision_url(&d), "http://127.0.0.1:8080/v1/decision");
-        assert_eq!(decision_models_url(&d), "http://127.0.0.1:8080/v1/decision/models");
+        assert_eq!(decision_url(&d), "http://127.0.0.1:8080/v1/systemone");
+        assert_eq!(decision_models_url(&d), "http://127.0.0.1:8080/v1/systemone/models");
         for base in [
             "http://127.0.0.1:8080/",
             "http://127.0.0.1:8080/v1",
             "http://127.0.0.1:8080/v1/",
-            "http://127.0.0.1:8080/v1/decision",
+            "http://127.0.0.1:8080/v1/systemone",
         ] {
             d.base_url = base.into();
-            assert_eq!(decision_url(&d), "http://127.0.0.1:8080/v1/decision", "base {base}");
-            assert_eq!(decision_models_url(&d), "http://127.0.0.1:8080/v1/decision/models", "base {base}");
+            assert_eq!(decision_url(&d), "http://127.0.0.1:8080/v1/systemone", "base {base}");
+            assert_eq!(decision_models_url(&d), "http://127.0.0.1:8080/v1/systemone/models", "base {base}");
         }
         // A server with a path prefix keeps it.
         d.base_url = "http://example.test:8080/proxy/v1".into();
-        assert_eq!(decision_url(&d), "http://example.test:8080/proxy/v1/decision");
+        assert_eq!(decision_url(&d), "http://example.test:8080/proxy/v1/systemone");
 
         let mut p = BackendConfig::default();
         p.base_url = "http://127.0.0.1:52625/v1/".into();
