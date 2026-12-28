@@ -1,6 +1,6 @@
 [package]
 name = "saccade"
-version = "0.1.0-prealpha.24"
+version = "0.1.0-prealpha.25"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

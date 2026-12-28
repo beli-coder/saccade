@@ -134,6 +134,13 @@ impl RequestTemplate {
         }
         inject_live_time(&mut api, time_line);
         let mut payload = Value::Object(self.base.clone());
+        // The image token budget is only meaningful when the request actually
+        // carries an image; omit it on text-only turns.
+        if self.base.contains_key("image-max-tokens")
+            && !messages.iter().any(|m| !m.images.is_empty())
+        {
+            payload.as_object_mut().expect("object").remove("image-max-tokens");
+        }
         payload["messages"] = Value::Array(api);
         if let Some(tools) = &self.tools {
             payload["tools"] = tools.clone();
@@ -390,6 +397,265 @@ fn spec_accepts(tools: &[Value], name: &str, args: &serde_json::Map<String, Valu
     false
 }
 
+/// Unwrap one fenced code block that makes up the entire message, e.g.
+/// ```` ```\ncapture_screen{}\n``` ````. Returns the input unchanged when it is
+/// not a single whole-message fence.
+fn unwrap_single_fence(s: &str) -> &str {
+    let Some(rest) = s.strip_prefix("```") else { return s };
+    let Some(nl) = rest.find('\n') else { return s };
+    let inner = &rest[nl + 1..];
+    let Some(body) = inner.strip_suffix("```") else { return s };
+    body.trim()
+}
+
+/// Parse one plain-text tool call: `name{}` or `name{key:value,...}` where a
+/// value is `<|"|>...<|"|>` (a quoted string token emitted by some local
+/// backends), JSON (`"...", 3, {"a":1}, [..]`), or a nested loose object.
+fn parse_plaintext_args(inner: &str) -> Option<serde_json::Map<String, Value>> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Some(serde_json::Map::new());
+    }
+    if inner.starts_with('{') {
+        // A JSON object supplied verbatim.
+        return match serde_json::from_str::<Value>(inner) {
+            Ok(Value::Object(m)) => Some(m),
+            _ => None,
+        };
+    }
+    // Split top-level `key: value` items, respecting quoted tokens, JSON
+    // strings, and nested braces/brackets.
+    let items = split_top_level(inner, ',')?;
+    let mut map = serde_json::Map::new();
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        let parts = split_top_level(item, ':')?;
+        if parts.len() != 2 {
+            return None;
+        }
+        let key = parts[0].trim().trim_matches('"').trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+            return None;
+        }
+        let value = parse_loose_value(parts[1].trim())?;
+        if map.insert(key.to_string(), value).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+/// Split `s` on `sep` at nesting depth 0, skipping over `<|"|>`-quoted tokens
+/// and JSON strings. Returns `None` for unbalanced input.
+fn split_top_level(s: &str, sep: char) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_json_string = false;
+    let mut escaped = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if s[i..].starts_with("<|\"|>") {
+            let rest = &s[i + 5..];
+            let end = rest.find("<|\"|>")?;
+            cur.push_str(&s[i..i + 5 + end + 5]);
+            i += 5 + end + 5;
+            continue;
+        }
+        let c = s[i..].chars().next()?;
+        let w = c.len_utf8();
+        if in_json_string {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_json_string = false;
+            }
+        } else {
+            match c {
+                '"' => {
+                    in_json_string = true;
+                    cur.push(c);
+                }
+                '{' | '[' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                '}' | ']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                    cur.push(c);
+                }
+                c if c == sep && depth == 0 => {
+                    out.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(c),
+            }
+        }
+        i += w;
+    }
+    if depth != 0 || in_json_string {
+        return None;
+    }
+    out.push(cur);
+    Some(out)
+}
+
+fn parse_loose_value(raw: &str) -> Option<Value> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with("<|\"|>") {
+        let inner = raw.strip_prefix("<|\"|>")?.strip_suffix("<|\"|>")?;
+        // A quoted token must be the whole value; an unsplit `<|"|>` would
+        // fail `strip_suffix` above.
+        if inner.contains("<|\"|>") {
+            return None;
+        }
+        return Some(Value::String(inner.to_string()));
+    }
+    if raw.starts_with('"') {
+        return serde_json::from_str::<Value>(raw).ok();
+    }
+    if raw.starts_with('{') && raw.ends_with('}') {
+        let inner = &raw[1..raw.len() - 1];
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(raw) {
+            return Some(Value::Object(m));
+        }
+        return parse_plaintext_args(inner).map(Value::Object);
+    }
+    if raw.starts_with('[') && raw.ends_with(']') {
+        // Arrays may contain quoted tokens: rewrite each to a JSON string and
+        // split on top-level commas.
+        let inner = raw[1..raw.len() - 1].trim();
+        if inner.is_empty() {
+            return Some(Value::Array(Vec::new()));
+        }
+        let items = split_top_level(inner, ',')?;
+        let mut arr = Vec::new();
+        for it in items {
+            arr.push(parse_loose_value(it.trim())?);
+        }
+        return Some(Value::Array(arr));
+    }
+    serde_json::from_str::<Value>(raw).ok()
+}
+
+fn plaintext_args_allowed(spec: &Value, args: &serde_json::Map<String, Value>) -> bool {
+    let params = spec.get("function").and_then(|f| f.get("parameters"));
+    let required: Vec<&str> = params
+        .and_then(|p| p.get("required"))
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    if !required.iter().all(|r| args.contains_key(*r)) {
+        return false;
+    }
+    match params.and_then(|p| p.get("properties")).and_then(|p| p.as_object()) {
+        Some(props) => args.keys().all(|k| props.contains_key(k)),
+        None => args.is_empty(),
+    }
+}
+
+/// Recover a tool call the model wrote as plain text instead of a structured
+/// `tool_calls` entry, e.g. `capture_screen{}` or
+/// `open_app{name:<|"|>target<|"|>}`.
+///
+/// Strict by construction: the entire message (optionally inside one fenced
+/// block) must be exactly one `name{...}` call, the name must match an
+/// advertised tool exactly, and the parsed arguments must be valid keys for
+/// that tool (required keys present, no unknown keys). Normal prose that
+/// merely mentions a tool name never matches.
+pub fn recover_plaintext_tool_call(content: &str, tools: &[Value]) -> Option<ToolCall> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 4096 {
+        return None;
+    }
+    let body = unwrap_single_fence(trimmed).trim();
+    let name_end = body
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if name_end == 0 {
+        return None;
+    }
+    let name = &body[..name_end];
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let rest = body[name_end..].trim_start();
+    if !rest.starts_with('{') || !rest.ends_with('}') {
+        return None;
+    }
+    // Braces must balance and the call must end exactly at the last `}` (no
+    // trailing prose, no early close).
+    let inner = &rest[1..rest.len() - 1];
+    let mut depth = 0i32;
+    let mut in_json_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i..].starts_with("<|\"|>") {
+            let tail = &inner[i + 5..];
+            let end = tail.find("<|\"|>")?;
+            i += 5 + end + 5;
+            continue;
+        }
+        let c = inner[i..].chars().next()?;
+        if in_json_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_json_string = false;
+            }
+        } else {
+            match c {
+                '"' => in_json_string = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += c.len_utf8();
+    }
+    if depth != 0 || in_json_string {
+        return None;
+    }
+    let spec = tools.iter().find(|s| {
+        s.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) == Some(name)
+    })?;
+    let args = parse_plaintext_args(inner)?;
+    if !plaintext_args_allowed(spec, &args) {
+        return None;
+    }
+    Some(ToolCall {
+        id: format!("call_{}", crate::chat::new_id()),
+        kind: "function".into(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: Value::Object(args).to_string(),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,9 +751,82 @@ mod tests {
         };
         let t = RequestTemplate::new(&params, "sys", None);
         assert!(t.body_fields_summary().contains("image-max-tokens=1120"));
+        // Text-only messages omit the image budget from the built payload...
+        let text_only = t.build_payload(&[ChatMessage::user("hi")], "now");
+        assert!(text_only.get("image-max-tokens").is_none());
+        // ...while a request carrying an image keeps it.
+        let img = crate::chat::ImageAttachment {
+            mime: "image/png".into(),
+            data_b64: "AAAA".into(),
+            width: 4,
+            height: 4,
+            label: None,
+        };
+        let with_image = t.build_payload(&[ChatMessage::user("hi").with_images(vec![img])], "now");
+        assert_eq!(with_image["image-max-tokens"], serde_json::json!(1120));
         params.image_max_tokens = 0;
         let t = RequestTemplate::new(&params, "sys", None);
         assert!(!t.body_fields_summary().contains("image-max-tokens"));
+    }
+
+    #[test]
+    fn plaintext_tool_call_fallback_is_strict() {
+        let tools = crate::tools::specs();
+        // Empty-argument call (required list empty).
+        let c = recover_plaintext_tool_call("capture_screen{}", &tools).unwrap();
+        assert_eq!(c.function.name, "capture_screen");
+        assert_eq!(c.function.arguments, "{}");
+        assert!(c.id.starts_with("call_"), "{}", c.id);
+        // Quoted-token string argument.
+        let c = recover_plaintext_tool_call("open_app{name:<|\"|>glimmer<|\"|>}", &tools).unwrap();
+        assert_eq!(c.function.name, "open_app");
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap();
+        assert_eq!(args["name"], "glimmer");
+        // Multi-argument, commas inside quoted tokens, and an array value.
+        let c = recover_plaintext_tool_call(
+            "sympy{operation:<|\"|>solve<|\"|>, equations:[<|\"|>x+y=3<|\"|>, <|\"|>x-y=1<|\"|>], expression:<|\"|>sin(x), cos(x)<|\"|>}",
+            &tools,
+        )
+        .unwrap();
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap();
+        assert_eq!(args["operation"], "solve");
+        assert_eq!(args["equations"][0], "x+y=3");
+        assert_eq!(args["equations"][1], "x-y=1");
+        assert_eq!(args["expression"], "sin(x), cos(x)");
+        // Nested loose object value.
+        let c = recover_plaintext_tool_call(
+            "sympy{operation:<|\"|>substitute<|\"|>, expression:<|\"|>x^2<|\"|>, substitutions:{x:<|\"|>2<|\"|>}}",
+            &tools,
+        )
+        .unwrap();
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap();
+        assert_eq!(args["substitutions"]["x"], "2");
+        // A whole-message fenced block is allowed.
+        let c = recover_plaintext_tool_call("```\ncapture_screen{}\n```", &tools).unwrap();
+        assert_eq!(c.function.name, "capture_screen");
+
+        // Normal prose mentioning a tool name is never executed.
+        for prose in [
+            "I will use capture_screen to look at your screen.",
+            "Use capture_screen{} to look at it.",
+            "The capture_screen{} call would run now.",
+            "capture_screen{} and then I will describe it.",
+            "```\ncapture_screen{}\n```\nthanks",
+            "First I thought about open_app{name:<|\"|>x<|\"|>} but changed my mind.",
+            "capture_screen{} is the right tool.",
+        ] {
+            assert!(
+                recover_plaintext_tool_call(prose, &tools).is_none(),
+                "prose must not run: {prose}"
+            );
+        }
+        // Exact tool name required, and arguments must fit the schema.
+        assert!(recover_plaintext_tool_call("unknown_tool{}", &tools).is_none());
+        assert!(recover_plaintext_tool_call("open_app{title:<|\"|>x<|\"|>}", &tools).is_none());
+        assert!(recover_plaintext_tool_call("open_app{}", &tools).is_none());
+        assert!(recover_plaintext_tool_call("capture_screen{x:1}", &tools).is_none());
+        assert!(recover_plaintext_tool_call("open_app{name:<|\"|>unterminated}", &tools).is_none());
+        assert!(recover_plaintext_tool_call("open_app{name:<|\"|>a<|\"|>, name:<|\"|>b<|\"|>}", &tools).is_none());
     }
 
     #[test]

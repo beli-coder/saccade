@@ -1303,6 +1303,15 @@ impl Default for BackendConfig {
 }
 
 impl BackendConfig {
+    /// Temperature paired with the effective thinking state of one request:
+    /// thinking turns use `thinking_temperature`, non-thinking turns use
+    /// `temperature`. Derived from the same flag that selects the serialized
+    /// thinking value, so `think=false` always pairs with the non-thinking
+    /// temperature.
+    pub fn effective_temperature(&self, thinking_on: bool) -> f32 {
+        if thinking_on { self.thinking_temperature } else { self.temperature }
+    }
+
     /// Effective thinking toggle for one primary request:
     /// `(param, on_value, off_value, is_on)`; an empty `param` means omit it.
     pub fn thinking_request(&self, force_think: bool) -> (String, String, String, bool) {
@@ -1476,6 +1485,12 @@ pub struct ToolsConfig {
     pub python_path: String,
     /// Timeout for one SymPy evaluation, in seconds.
     pub sympy_timeout_s: u32,
+    /// Safety net for backends that write a tool call as plain text instead of
+    /// structured `tool_calls` (e.g. `capture_screen{}`,
+    /// `open_app{name:<|"|>...<|"|>}`). Parsed only when the whole message (or
+    /// one fenced block) is exactly one call naming an advertised tool;
+    /// normal prose never runs.
+    pub plaintext_tool_fallback: bool,
 }
 
 impl Default for ToolsConfig {
@@ -1485,6 +1500,7 @@ impl Default for ToolsConfig {
             confirm_all: true,
             python_path: String::new(),
             sympy_timeout_s: 15,
+            plaintext_tool_fallback: true,
         }
     }
 }
@@ -1854,7 +1870,7 @@ mod tests {
         let b = &cfg.backends.primary;
         let params = crate::provider::ChatParams {
             model: b.model.clone(),
-            temperature: if b.reasoning { b.thinking_temperature } else { b.temperature },
+            temperature: b.effective_temperature(b.reasoning),
             max_tokens: b.max_tokens,
             reasoning_param: b.reasoning_param.clone(),
             reasoning_on_value: b.reasoning_on_value.clone(),
@@ -2105,6 +2121,60 @@ mod tests {
         legacy.reasoning = false;
         let (p, on_v, off_v, on) = legacy.thinking_request(false);
         assert_eq!((p.as_str(), on_v.as_str(), off_v.as_str(), on), ("reasoning_effort", "low", "high", false));
+    }
+
+    #[test]
+    fn think_false_pairs_with_the_non_thinking_temperature() {
+        // Default non-thinking temperature is 0.0; thinking is 1.0. A
+        // non-thinking turn must serialize think=false with temperature 0.0.
+        let mut b = BackendConfig::default();
+        b.thinking_param = Some("think".into());
+        b.thinking_override = Some(false);
+        let (p, on_v, off_v, on) = b.thinking_request(false);
+        assert!(!on);
+        let temperature = b.effective_temperature(on);
+        assert_eq!(temperature, 0.0);
+        let params = crate::provider::ChatParams {
+            model: "m".into(),
+            temperature,
+            max_tokens: 64,
+            reasoning_param: p,
+            reasoning_on_value: on_v,
+            reasoning_off_value: off_v,
+            reasoning: on,
+            tools: false,
+            image_max_tokens: 0,
+        };
+        let payload = crate::fastpath::RequestTemplate::new(&params, "sys", None)
+            .build_payload(&[crate::chat::ChatMessage::user("hi")], "now");
+        assert_eq!(payload["think"], serde_json::json!(false));
+        assert_eq!(payload["temperature"], serde_json::json!(0.0));
+
+        // An explicit profile with a different non-thinking value sends that
+        // configured value, never the thinking temperature.
+        b.temperature = 0.25;
+        let (_, _, _, off_on) = b.thinking_request(false);
+        assert_eq!(b.effective_temperature(off_on), 0.25);
+
+        // Thinking-on turns use the thinking temperature with think=true.
+        b.thinking_override = Some(true);
+        let (p, on_v, off_v, on) = b.thinking_request(false);
+        assert!(on);
+        let params = crate::provider::ChatParams {
+            model: "m".into(),
+            temperature: b.effective_temperature(on),
+            max_tokens: 64,
+            reasoning_param: p,
+            reasoning_on_value: on_v,
+            reasoning_off_value: off_v,
+            reasoning: on,
+            tools: false,
+            image_max_tokens: 0,
+        };
+        let payload = crate::fastpath::RequestTemplate::new(&params, "sys", None)
+            .build_payload(&[crate::chat::ChatMessage::user("hi")], "now");
+        assert_eq!(payload["think"], serde_json::json!(true));
+        assert_eq!(payload["temperature"], serde_json::json!(1.0));
     }
 
     #[test]

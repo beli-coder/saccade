@@ -21,7 +21,7 @@ use crate::escalation::{self, EscErrorKind, EscEvent, EscalationClient, Escalati
 use crate::decision::{self, GateAction, GateReport, ProbeCache, ToolTier};
 use crate::endpoint_test::{self, EndpointRole, EndpointTestReport};
 use crate::remote_health::{self, BreakerUiState, DispatchPermit, EscalationBreaker, ProbeStop};
-use crate::perf::{TurnPath, TurnTiming};
+use crate::perf::{TurnClock, TurnPath, TurnTiming};
 use crate::tool_tiers::{self, ToolTiers};
 use crate::logging;
 use crate::platform::{Capture, HotkeyKind, PlatformEvent};
@@ -606,8 +606,10 @@ struct SaccadeApp {
     models: Vec<String>,
     models_loading: bool,
     models_error: Option<String>,
-    /// When the user pressed Enter and the message entered the request path.
-    send_started: Option<Instant>,
+    /// Per-turn/request stopwatch for the `enter->first token` latency. Reset
+    /// at the start of every turn, retry and request so TTFT never accumulates
+    /// across the session.
+    turn_clock: TurnClock,
     /// Whether the first streamed token latency has been logged for this turn.
     first_token_logged: bool,
     /// Decode speed reported by the backend for the most recent response
@@ -617,6 +619,10 @@ struct SaccadeApp {
     /// characters of answer have arrived since (roughly 4 characters a token).
     stream_started: Option<Instant>,
     stream_chars: u64,
+    /// Re-entrancy guard for synchronous tool dispatch: a tool that finishes
+    /// inline calls back into `process_tools`, which must not start a second
+    /// request while the outer dispatch loop is still running.
+    tool_dispatch_active: bool,
     /// Re-assert foreground on the frame after the window is shown.
     raise_pending: bool,
     /// A FastFlowLM start/restart is in progress (disables the backend buttons).
@@ -834,8 +840,9 @@ impl SaccadeApp {
             models: Vec::new(),
             models_loading: false,
             models_error: None,
-            send_started: None,
+            turn_clock: TurnClock::default(),
             first_token_logged: false,
+            tool_dispatch_active: false,
             last_tps: None,
             stream_started: None,
             stream_chars: 0,
@@ -1438,7 +1445,7 @@ impl SaccadeApp {
         ttft_ms: Option<u64>,
         total_ms: Option<u64>,
     ) {
-        let now_total = self.send_started.map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        let now_total = self.turn_clock.elapsed_ms();
         let Some(i) = idx else { return };
         let Some(m) = self.conv.messages.get_mut(i) else { return };
         let Some(t) = m.trace.as_mut() else { return };
@@ -1464,9 +1471,9 @@ impl SaccadeApp {
     fn apply_stream_text(&mut self, content: Option<TextUpdate>, reasoning: Option<TextUpdate>) {
         if !self.first_token_logged && (content.is_some() || reasoning.is_some()) {
             self.first_token_logged = true;
-            let ttft = self.send_started.map(|t0| t0.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            let ttft = self.turn_clock.elapsed_ms();
             if let Some(ms) = ttft {
-                logging::info(&format!("enter→first token: {ms} ms"));
+                logging::info(&format!("enter->first token: {ms} ms"));
             }
             if let Some(i) = self.stream_msg {
                 if let Some(t) = self.conv.messages.get_mut(i).and_then(|m| m.trace.as_mut()) {
@@ -1626,9 +1633,20 @@ impl SaccadeApp {
                                 }
                                 None => Vec::new(),
                             };
-                            if let Some(call) =
+                            // Structured JSON recovery first; then the strict
+                            // plain-text `name{...}` fallback when the user
+                            // enabled it. Both only act on an exact advertised
+                            // tool name at clean message boundaries.
+                            let recovered = if let Some(call) =
                                 crate::fastpath::recover_text_tool_call(&content, &specs)
                             {
+                                Some(call)
+                            } else if self.config.tools.plaintext_tool_fallback {
+                                crate::fastpath::recover_plaintext_tool_call(&content, &specs)
+                            } else {
+                                None
+                            };
+                            if let Some(call) = recovered {
                                 if let Some(m) = self.conv.messages.get_mut(idx) {
                                     m.content.clear();
                                     m.tool_calls.push(call.clone());
@@ -1673,7 +1691,7 @@ impl SaccadeApp {
                                 if why.is_empty() { "-" } else { why.as_str() }
                             ));
                             self.push_turn_hop(format!(
-                                "primary({}) → primary({}) (reason=request_more_tools:{})",
+                                "primary({}) -> primary({}) (reason=request_more_tools:{})",
                                 cur.as_str(),
                                 want.as_str(),
                                 if why.is_empty() { "-".to_string() } else { trace::safe_token(&why) }
@@ -1852,7 +1870,7 @@ impl SaccadeApp {
                         }
                         logging::info(&escalation::log_trigger("return_to_primary", &reason, false));
                         self.push_turn_hop(format!(
-                            "escalation → primary (reason=return_to_primary:{})",
+                            "escalation -> primary (reason=return_to_primary:{})",
                             trace::safe_token(&reason)
                         ));
                         self.route = Route::Local(LocalRoute::normal());
@@ -2023,7 +2041,7 @@ impl SaccadeApp {
                     ..LocalRoute::normal()
                 });
                 self.push_turn_hop(format!(
-                    "escalation → primary (fallback reason={})",
+                    "escalation -> primary (fallback reason={})",
                     trace::safe_token(&kind_name)
                 ));
                 self.start_request(ctx);
@@ -2323,9 +2341,8 @@ impl SaccadeApp {
         self.turn_hops.clear();
         self.route = Route::Local(LocalRoute::normal());
         self.last_activity = Instant::now();
-        if self.send_started.is_none() {
-            self.send_started = Some(Instant::now());
-        }
+        // Fresh stopwatch for this user turn (never accumulate from an earlier turn).
+        self.turn_clock.restart();
         self.input.clear();
         self.focus_input = true;
         self.error = None;
@@ -2394,6 +2411,10 @@ impl SaccadeApp {
     /// Start an escalated request for the current conversation. Returns nothing;
     /// failures are handled by `handle_escalation` events or immediate fallback.
     fn start_escalated_request(&mut self, ctx: &egui::Context) {
+        if self.tool_round > 0 {
+            // A tool follow-up is its own request: measure its TTFT freshly.
+            self.turn_clock.restart();
+        }
         let cfg = self.config.backends.escalation.clone();
         let primary_label = config::backend_label(&self.config.backends.primary);
         if !cfg.enabled {
@@ -2429,7 +2450,7 @@ impl SaccadeApp {
                         ..LocalRoute::normal()
                     });
                     self.push_turn_hop(format!(
-                        "escalation → primary (fallback reason={})",
+                        "escalation -> primary (fallback reason={})",
                         trace::safe_token(&reason_t)
                     ));
                     self.start_local_request(ctx);
@@ -2626,12 +2647,16 @@ impl SaccadeApp {
             self.conv.escalation.sticky,
         ));
         self.push_turn_hop(format!(
-            "primary → escalation (reason={})",
+            "primary -> escalation (reason={})",
             trace::safe_token(&format!("{source}:{reason}"))
         ));
     }
 
     fn start_local_request(&mut self, ctx: &egui::Context) {
+        if self.tool_round > 0 {
+            // A tool follow-up is its own request: measure its TTFT freshly.
+            self.turn_clock.restart();
+        }
         self.error = None;
         self.first_token_logged = false;
         let lr = match &self.route {
@@ -2687,9 +2712,9 @@ impl SaccadeApp {
             tools_enabled,
             self.config.research.mode,
         );
-        // Effective temperature follows the thinking mode (FLM verified
-        // fastest: 0.0 non-thinking, 1.0 thinking).
-        let temperature = if reasoning { b.thinking_temperature } else { b.temperature };
+        // Effective temperature follows the same thinking flag that selects
+        // the serialized toggle (think=false pairs with `temperature`).
+        let temperature = b.effective_temperature(reasoning);
         // Image geometry follows the served model: Qwen3.5's 32-px grid, or
         // Gemma 4's (Gemma4 / Nemotron Bolt E4B) 48-px grid and token budget.
         let vision = crate::chat::VisionModel::for_model(&model, self.config.screenshot.image_max_tokens);
@@ -2697,6 +2722,27 @@ impl SaccadeApp {
             crate::chat::VisionModel::Gemma4 { budget } if self.config.screenshot.image_max_tokens > 0 => budget,
             _ => 0,
         };
+        let (trimmed, dropped) = crate::chat::trim_for_request(
+            &self.conv.messages,
+            b.context_tokens,
+            max_tokens,
+            &system_prompt,
+            tool_specs.as_deref().map(|v| v.as_slice()),
+            self.config.history.max_tokens,
+            vision,
+        );
+        if dropped {
+            logging::info(&format!(
+                "context trim: sending {} of {} messages ({} tokens budget)",
+                trimmed.len(),
+                self.conv.messages.len(),
+                b.context_tokens
+            ));
+        }
+        // The image token budget is only sent when the request actually
+        // carries an image; text-only turns omit it.
+        let has_images = trimmed.iter().any(|m| !m.images.is_empty());
+        let image_max_tokens = if has_images { image_max_tokens } else { 0 };
         let params = ChatParams {
             model: model.clone(),
             temperature,
@@ -2735,23 +2781,6 @@ impl SaccadeApp {
             ));
         }
         let template = &self.template_cache.as_ref().expect("template cache").1;
-        let (trimmed, dropped) = crate::chat::trim_for_request(
-            &self.conv.messages,
-            b.context_tokens,
-            max_tokens,
-            &system_prompt,
-            tool_specs.as_deref().map(|v| v.as_slice()),
-            self.config.history.max_tokens,
-            vision,
-        );
-        if dropped {
-            logging::info(&format!(
-                "context trim: sending {} of {} messages ({} tokens budget)",
-                trimmed.len(),
-                self.conv.messages.len(),
-                b.context_tokens
-            ));
-        }
         // Serialize the request here on the UI thread: the static prefix is
         // reused byte-for-byte and the live local date/time (computed fresh for
         // every path: chat, screenshot, tool follow-up, retry) is appended
@@ -2847,7 +2876,7 @@ impl SaccadeApp {
             if tools_enabled { Some(lr.tier.as_str()) } else { None },
             &local_tool_names,
         );
-        tr.push_event(trace::outbound_summary(&trimmed));
+        tr.push_event(trace::outbound_summary_with_system(&system_prompt, &trimmed));
         let idx = self.conv.push(ChatMessage::assistant(""));
         {
             let m = &mut self.conv.messages[idx];
@@ -2924,11 +2953,8 @@ impl SaccadeApp {
             }
         });
         self.stream_abort = Some(handle.abort_handle());
-        if let Some(t0) = self.send_started {
-            logging::info(&format!(
-                "enter→request spawned: {} ms",
-                t0.elapsed().as_millis()
-            ));
+        if let Some(ms) = self.turn_clock.elapsed_ms() {
+            logging::info(&format!("enter->request spawned: {ms} ms"));
         }
     }
 
@@ -3005,8 +3031,10 @@ impl SaccadeApp {
         if self.busy {
             return;
         }
+        self.turn_clock.restart();
+        self.tool_round = 0;
         self.set_gate_skipped("manual_retry");
-        self.push_turn_hop("primary → primary(full) (reason=manual_retry)");
+        self.push_turn_hop("primary -> primary(full) (reason=manual_retry)");
         self.route = Route::Local(LocalRoute {
             tier: ToolTier::Full,
             ..LocalRoute::normal()
@@ -3024,9 +3052,11 @@ impl SaccadeApp {
         if self.busy {
             return;
         }
+        self.turn_clock.restart();
+        self.tool_round = 0;
         escalation::reset_session(&mut self.conv.escalation);
         self.set_gate_skipped("manual_retry");
-        self.push_turn_hop("escalation → primary (reason=manual_retry)");
+        self.push_turn_hop("escalation -> primary (reason=manual_retry)");
         self.escalation_attempted = true;
         self.fallback_attempted = true;
         self.route = Route::Local(LocalRoute {
@@ -3071,6 +3101,7 @@ impl SaccadeApp {
         self.escalation_overrides = overrides;
         self.escalation_manual_probe = true;
         self.escalations_used = 0;
+        self.turn_clock.restart();
         self.set_gate_skipped("manual_retry");
         self.busy = true;
         self.begin_escalation(source, reason);
@@ -3093,11 +3124,20 @@ impl SaccadeApp {
     // ----------------------------------------------------------------- tools
 
     fn process_tools(&mut self, ctx: &egui::Context) {
+        if self.tool_dispatch_active {
+            // A synchronous tool finished inline and called back into
+            // dispatch; the outer loop continues from here (one follow-up
+            // request, no duplicate dispatches).
+            return;
+        }
+        self.tool_dispatch_active = true;
         loop {
             if self.awaiting_async_tool.is_some() || self.pending_confirm.is_some() {
+                self.tool_dispatch_active = false;
                 return;
             }
             let Some(call) = self.queued_tools.pop_front() else {
+                self.tool_dispatch_active = false;
                 if self.tool_round < MAX_TOOL_ROUNDS {
                     self.start_request(ctx);
                 } else {
@@ -3108,6 +3148,7 @@ impl SaccadeApp {
             };
             if tools::requires_confirmation(&call.function.name) {
                 self.pending_confirm = Some(call);
+                self.tool_dispatch_active = false;
                 return;
             }
             self.run_tool(call, ctx);

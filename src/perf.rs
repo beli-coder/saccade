@@ -7,7 +7,7 @@
 //! microsecond timings and `warn=budget_exceeded` when the total overruns.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Hard ceilings in nanoseconds. Values mirror the documented table
 /// (500 ns = 0.5 µs, 5 ms = 5_000_000 ns).
@@ -99,20 +99,45 @@ impl TurnTiming {
     }
 
     pub fn over_budget(&self, path: TurnPath) -> bool {
-        self.total_ns() > path.harness_ceiling_ns()
-            || self.schema_ns > SCHEMA_ATTACH_NS
-            || self.state_ns > STATE_BUILD_NS
-            || self.serialize_ns > JSON_ASSEMBLE_NS
-            || self.sanitize_ns > ARGS_SANITIZE_NS
+        self.budget_overrun(path).is_some()
+    }
+
+    /// The first ceiling this turn exceeded, as `(what, ceiling_ns)`. The
+    /// total harness budget is checked first, then each measured step. Used so
+    /// the `perf turn:` warning names the ceiling that actually tripped
+    /// (a step ceiling can be far below the total harness ceiling).
+    pub fn budget_overrun(&self, path: TurnPath) -> Option<(&'static str, u64)> {
+        if self.total_ns() > path.harness_ceiling_ns() {
+            return Some(("total", path.harness_ceiling_ns()));
+        }
+        if self.schema_ns > SCHEMA_ATTACH_NS {
+            return Some(("schema_attach", SCHEMA_ATTACH_NS));
+        }
+        if self.state_ns > STATE_BUILD_NS {
+            return Some(("state_build", STATE_BUILD_NS));
+        }
+        if self.serialize_ns > JSON_ASSEMBLE_NS {
+            return Some(("json_assemble", JSON_ASSEMBLE_NS));
+        }
+        if self.sanitize_ns > ARGS_SANITIZE_NS {
+            return Some(("args_sanitize", ARGS_SANITIZE_NS));
+        }
+        None
     }
 
     /// `perf turn: path=... harness_us=... schema_us=... serialize_us=... dns_cached=... warn=...`
     pub fn log_line(&self, path: TurnPath) -> String {
         let warn = if self.over_budget(path) { "budget_exceeded" } else { "none" };
         let model = if self.routed_model.trim().is_empty() { "-" } else { self.routed_model.trim() };
-        let think = self.think.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("none");
+        // `think` holds the serialized field text (e.g. `think=false`); print
+        // it once instead of `think=think=false`.
+        let think = match self.think.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) if t.contains('=') => t.to_string(),
+            Some(t) => format!("think={t}"),
+            None => "think=none".to_string(),
+        };
         format!(
-            "perf turn: path={} model={} think={} harness_us={} schema_us={} serialize_us={} dns_cached={} warn={warn}",
+            "perf turn: path={} model={} {} harness_us={} schema_us={} serialize_us={} dns_cached={} warn={warn}",
             path.as_str(),
             model,
             think,
@@ -126,11 +151,51 @@ impl TurnTiming {
     /// Emit the `perf turn:` line (and a warning when over budget).
     pub fn emit(&self, path: TurnPath) {
         let line = self.log_line(path);
-        if self.over_budget(path) {
-            crate::logging::warn(&format!("{line} ceiling_us={}", path.harness_ceiling_ns() / NS_PER_US));
+        if let Some((what, ceiling_ns)) = self.budget_overrun(path) {
+            crate::logging::warn(&format!(
+                "{line} over={what} ceiling_us={} step_us={}",
+                ceiling_ns / NS_PER_US,
+                match what {
+                    "schema_attach" => self.schema_ns / NS_PER_US,
+                    "state_build" => self.state_ns / NS_PER_US,
+                    "json_assemble" => self.serialize_ns / NS_PER_US,
+                    "args_sanitize" => self.sanitize_ns / NS_PER_US,
+                    _ => self.total_ns() / NS_PER_US,
+                }
+            ));
         } else {
             crate::logging::info(&line);
         }
+    }
+}
+
+/// Per-turn stopwatch for the `enter->first token` / TTFT measurement. A
+/// `restart()` at the start of every turn, retry and request keeps the
+/// measurement from accumulating across the session.
+#[derive(Clone, Debug, Default)]
+pub struct TurnClock {
+    started: Option<Instant>,
+}
+
+impl TurnClock {
+    /// Start measuring a new turn/request from now.
+    pub fn restart(&mut self) {
+        self.started = Some(Instant::now());
+    }
+
+    /// Elapsed time since the last `restart`, or `None` if never started.
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.started.map(|t| t.elapsed())
+    }
+
+    /// Elapsed milliseconds since the last `restart` (saturating at u64::MAX).
+    pub fn elapsed_ms(&self) -> Option<u64> {
+        self.elapsed().map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    /// Whether the clock is running.
+    pub fn is_running(&self) -> bool {
+        self.started.is_some()
     }
 }
 
@@ -226,9 +291,44 @@ mod tests {
             ..Default::default()
         };
         let line = t.log_line(TurnPath::Primary);
-        assert!(line.starts_with("perf turn: path=primary model=model-x think=think=false "), "{line}");
+        assert!(line.starts_with("perf turn: path=primary model=model-x think=false "), "{line}");
         assert!(line.ends_with("warn=none"), "{line}");
         assert!(!t.over_budget(TurnPath::Primary));
+        // A serialized effort field is printed once, not as `think=effort=...`.
+        let e = TurnTiming { think: Some("effort=high".into()), dns_cached: true, ..Default::default() };
+        assert!(e.log_line(TurnPath::Escalation).contains(" effort=high "), "{line}");
+    }
+
+    #[test]
+    fn budget_overrun_names_the_ceiling_that_tripped() {
+        // Small total, but the JSON-assemble step is over its own 500 us cap.
+        let t = TurnTiming { serialize_ns: JSON_ASSEMBLE_NS + 1, dns_cached: true, ..Default::default() };
+        assert!(t.total_ns() < HARNESS_PRIMARY_NS);
+        assert!(t.over_budget(TurnPath::Primary));
+        let (what, ceiling) = t.budget_overrun(TurnPath::Primary).unwrap();
+        assert_eq!((what, ceiling), ("json_assemble", JSON_ASSEMBLE_NS));
+        let over = TurnTiming { serialize_ns: HARNESS_PRIMARY_NS + 1, ..Default::default() };
+        assert_eq!(over.budget_overrun(TurnPath::Primary), Some(("total", HARNESS_PRIMARY_NS)));
+        // Escalation gets the larger total ceiling.
+        let e = TurnTiming { other_ns: 5_500_000, ..Default::default() };
+        assert!(e.over_budget(TurnPath::Primary));
+        assert!(!e.over_budget(TurnPath::Escalation));
+    }
+
+    #[test]
+    fn turn_clock_measures_each_turn_independently() {
+        let mut c = TurnClock::default();
+        assert!(!c.is_running());
+        c.restart();
+        std::thread::sleep(Duration::from_millis(12));
+        let first = c.elapsed_ms().unwrap();
+        assert!(first >= 10, "{first}");
+        // A second turn restarts the stopwatch instead of accumulating.
+        c.restart();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = c.elapsed_ms().unwrap();
+        assert!(second < first, "second {second} should be less than first {first}");
+        assert!(second < 200, "{second}");
     }
 
     #[test]

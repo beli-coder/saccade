@@ -97,7 +97,7 @@ impl GateTrace {
             out.push(format!("latency: {ms} ms"));
         }
         let esc = match (self.needs_escalation, self.escalate_threshold) {
-            (Some(v), Some(t)) => format!("needs_escalation = {v:.3} (threshold {t:.3}) → {}", if v >= t { "at/over" } else { "under" }),
+            (Some(v), Some(t)) => format!("needs_escalation = {v:.3} (threshold {t:.3}) -> {}", if v >= t { "at/over" } else { "under" }),
             (Some(v), None) => format!("needs_escalation = {v:.3}"),
             _ => "needs_escalation = -".to_string(),
         };
@@ -190,11 +190,37 @@ pub struct RoutingTrace {
 }
 
 fn log_token(s: &str) -> String {
-    let clean: String = s
+    // Whitespace runs become one `_`; other unsafe characters become `_`;
+    // repeated `_` collapse so `primary -> escalation` reads
+    // `primary_->_escalation` instead of `primary___escalation`.
+    let mapped: String = s
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | ' ' | '=' | '(' | ')') { c } else { '_' })
+        .map(|c| {
+            if c.is_whitespace() {
+                '_'
+            } else if c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | ':' | '/' | '=' | '(' | ')' | '>' | ',')
+            {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let clean = clean.split_whitespace().collect::<Vec<_>>().join("_");
+    let mut clean = String::with_capacity(mapped.len());
+    let mut last_underscore = false;
+    for c in mapped.chars() {
+        if c == '_' {
+            if !last_underscore {
+                clean.push('_');
+            }
+            last_underscore = true;
+        } else {
+            clean.push(c);
+            last_underscore = false;
+        }
+    }
+    let clean = clean.trim_matches('_').to_string();
     if clean.is_empty() { "-".into() } else { clean.chars().take(120).collect() }
 }
 
@@ -284,7 +310,10 @@ impl RoutingTrace {
             parts.push(format!("effort {e}"));
         }
         if let Some(t) = self.think.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push(format!("think {t}"));
+            let t = t.trim();
+            // Stored as the serialized field text (`think=false`,
+            // `effort=high`); show it once without a doubled key.
+            parts.push(if t.contains('=') { t.to_string() } else { format!("think {t}") });
         }
         if let Some(r) = self.fallback_reason.as_deref().filter(|s| !s.trim().is_empty()) {
             parts.push(format!("fallback reason={r}"));
@@ -313,7 +342,8 @@ impl RoutingTrace {
             out.push(format!("effort: {e}"));
         }
         if let Some(t) = self.think.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push(format!("think: {t}"));
+            let t = t.trim();
+            out.push(if t.contains('=') { t.to_string() } else { format!("think: {t}") });
         }
         if let Some(r) = self.fallback_reason.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push(format!("fallback: reason={r}"));
@@ -362,8 +392,18 @@ impl RoutingTrace {
 /// Compact outbound role/message/char counts, e.g.
 /// `outbound: sys=1/2400ch user=2/120ch asst=1/80ch tool=1/900ch`.
 pub fn outbound_summary(messages: &[ChatMessage]) -> String {
+    outbound_summary_with_system("", messages)
+}
+
+/// Same as [`outbound_summary`], counting the separately-built system prompt
+/// (primary requests pass it outside the trimmed conversation).
+pub fn outbound_summary_with_system(system_prompt: &str, messages: &[ChatMessage]) -> String {
     let (mut n_sys, mut n_user, mut n_asst, mut n_tool) = (0usize, 0, 0, 0);
     let (mut c_sys, mut c_user, mut c_asst, mut c_tool) = (0usize, 0, 0, 0);
+    if !system_prompt.trim().is_empty() {
+        n_sys = 1;
+        c_sys = system_prompt.chars().count();
+    }
     for m in messages {
         let mut chars = m.content.chars().count();
         for c in &m.tool_calls {
@@ -380,7 +420,7 @@ pub fn outbound_summary(messages: &[ChatMessage]) -> String {
     }
     format!(
         "outbound: sys={n_sys}/{c_sys}ch user={n_user}/{c_user}ch asst={n_asst}/{c_asst}ch tool={n_tool}/{c_tool}ch ({} msgs)",
-        messages.len()
+        messages.len() + if n_sys > 0 { 1 } else { 0 }
     )
 }
 
@@ -531,7 +571,7 @@ mod tests {
         };
         assert_eq!(gate_summary(&g), "gate: esc 0.77 · full 0.80 · high · 61 ms");
         let d = g.detail_lines().join("\n");
-        assert!(d.contains("needs_escalation = 0.770 (threshold 0.400) → at/over"), "{d}");
+        assert!(d.contains("needs_escalation = 0.770 (threshold 0.400) -> at/over"), "{d}");
         assert!(d.contains("full_prob 0.800, promote at 0.300"), "{d}");
         assert!(d.contains("initial_effort = high (allowed: low,medium,high; ok)"), "{d}");
         assert!(d.contains("action: escalate"), "{d}");
@@ -549,7 +589,7 @@ mod tests {
     fn trace_timeline_log_line_and_tools() {
         let mut t = RoutingTrace::new("escalation", "label-x", "cfg-model");
         t.record_gate(GateTrace { action: "escalate".into(), latency_ms: Some(12), needs_escalation: Some(0.9), escalate_threshold: Some(0.4), ..Default::default() });
-        t.push_hop("primary(basic) → escalate_reasoning → escalation");
+        t.push_hop("primary(basic) -> escalate_reasoning -> escalation");
         t.record_tools(Some("full"), &["a".into(), "b".into()]);
         t.record_tool_call("a");
         t.response_model = Some("cfg-model".into());
@@ -558,7 +598,7 @@ mod tests {
         let b = t.badge();
         assert!(b.contains("escalation · label-x"), "{b}");
         assert!(b.contains("tools: full (2)"), "{b}");
-        assert!(b.contains("primary(basic) → escalate_reasoning → escalation"), "{b}");
+        assert!(b.contains("primary(basic) -> escalate_reasoning -> escalation"), "{b}");
         let tl = t.timeline_lines().join("\n");
         assert!(tl.contains("role=escalation"), "{tl}");
         assert!(tl.contains("ttft: 140 ms"), "{tl}");
@@ -569,6 +609,8 @@ mod tests {
         assert!(log.contains("model_match=ok"), "{log}");
         assert!(log.contains("tool_names=a,b"), "{log}");
         assert!(log.contains("gate=escalate"), "{log}");
+        // Log tokens keep the ASCII arrow and do not mangle spaces into `___`.
+        assert!(log.contains("primary(basic)_->_escalate_reasoning_->_escalation"), "{log}");
     }
 
     #[test]
@@ -580,11 +622,28 @@ mod tests {
         ];
         let s = outbound_summary(&msgs);
         assert_eq!(s, "outbound: sys=0/0ch user=1/5ch asst=1/8ch tool=1/10ch (3 msgs)");
+        let with_sys = outbound_summary_with_system("abc", &msgs);
+        assert_eq!(with_sys, "outbound: sys=1/3ch user=1/5ch asst=1/8ch tool=1/10ch (4 msgs)");
         let api = vec![
             serde_json::json!({"role":"system","content":"abc"}),
             serde_json::json!({"role":"user","content":"hello"}),
         ];
         assert_eq!(outbound_summary_json(&api), "outbound: sys=1/3ch user=1/5ch asst=0/0ch tool=0/0ch (2 msgs)");
+    }
+
+    #[test]
+    fn think_toggle_is_shown_once_in_badge_and_timeline() {
+        let mut t = RoutingTrace::new("primary", "p", "m");
+        t.think = Some("think=false".into());
+        let b = t.badge();
+        assert!(b.contains("think=false"), "{b}");
+        assert!(!b.contains("think think=false"), "{b}");
+        let tl = t.timeline_lines().join("\n");
+        assert!(tl.contains("think=false"), "{tl}");
+        assert!(!tl.contains("think: think=false"), "{tl}");
+        // A plain value without `=` keeps the readable label.
+        t.think = Some("off".into());
+        assert!(t.badge().contains("think off"), "{}", t.badge());
     }
 
     #[test]

@@ -653,6 +653,10 @@ pub fn trim_for_request(
         .saturating_sub(reserved)
         .max(128);
     let mut out = messages.to_vec();
+    // The empty streaming placeholder is not conversation content; a retry or
+    // a failed stream can leave one at the tail, which would otherwise be
+    // counted in the outbound summary (asst=1/0ch) and sent.
+    strip_trailing_placeholders(&mut out);
     let before = out.len();
     // Stale screenshots from earlier turns are not resent; the current turn's
     // images stay.
@@ -675,22 +679,59 @@ pub fn trim_for_request(
     (out, dropped)
 }
 
+/// Drop trailing empty assistant placeholders (the streaming slot) so they are
+/// never counted, estimated or serialized as conversation content.
+pub fn strip_trailing_placeholders(messages: &mut Vec<ChatMessage>) {
+    while matches!(
+        messages.last(),
+        Some(m) if m.role == Role::Assistant
+            && m.content.trim().is_empty()
+            && m.tool_calls.is_empty()
+            && m.images.is_empty()
+            && m.reasoning.as_deref().unwrap_or("").trim().is_empty()
+    ) {
+        messages.pop();
+    }
+}
+
 /// Tokens kept free for chat-template overhead, token-estimate error and
 /// framing, in addition to the answer budget.
 pub const REQUEST_SAFETY_TOKENS: u32 = 192;
 
 /// Convert our messages plus a system prompt into OpenAI chat-completions JSON.
+///
+/// Tool messages are kept in a contiguous run immediately after the assistant
+/// message whose `tool_calls` they answer (templates resolve a tool result by
+/// its call id or by order). Tool-produced image messages are deferred until
+/// after the whole run, so one screenshot result cannot split another tool
+/// result away from its call. A tool result whose id is missing or mismatched
+/// is paired with the next unused call of that assistant message; a tool
+/// result with no matching call is dropped rather than producing an invalid
+/// request.
 pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Value> {
     let mut out = Vec::new();
     if !system_prompt.trim().is_empty() {
         out.push(json!({"role": "system", "content": system_prompt}));
     }
+    // (call id, used by a tool result already emitted)
+    let mut pending_calls: Vec<(String, bool)> = Vec::new();
+    let mut deferred_images: Vec<Value> = Vec::new();
+    let flush_images = |out: &mut Vec<Value>, deferred: &mut Vec<Value>| {
+        if !deferred.is_empty() {
+            out.append(deferred);
+        }
+    };
     for m in messages {
+        if m.role != Role::Tool {
+            flush_images(&mut out, &mut deferred_images);
+        }
         match m.role {
             Role::System => {
                 out.push(json!({"role": "system", "content": m.content}));
+                pending_calls.clear();
             }
             Role::User => {
+                pending_calls.clear();
                 if m.images.is_empty() {
                     out.push(json!({"role": "user", "content": m.content}));
                 } else {
@@ -708,6 +749,11 @@ pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Val
                 }
             }
             Role::Assistant => {
+                pending_calls = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| (tc.id.trim().to_string(), false))
+                    .collect();
                 let mut v = json!({"role": "assistant", "content": m.content});
                 if !m.tool_calls.is_empty() {
                     let calls: Vec<Value> = m
@@ -726,14 +772,41 @@ pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Val
                 out.push(v);
             }
             Role::Tool => {
+                let raw_id = m.tool_call_id.as_deref().map(str::trim).unwrap_or("");
+                let mut paired: Option<(usize, String)> = None;
+                if !raw_id.is_empty() {
+                    if let Some(pos) = pending_calls
+                        .iter()
+                        .position(|(id, used)| !*used && id == raw_id)
+                    {
+                        paired = Some((pos, raw_id.to_string()));
+                    } else if let Some(pos) = pending_calls.iter().position(|(id, _)| id == raw_id) {
+                        paired = Some((pos, raw_id.to_string()));
+                    }
+                }
+                if paired.is_none() {
+                    if let Some(pos) = pending_calls
+                        .iter()
+                        .position(|(id, used)| !*used && !id.is_empty())
+                    {
+                        let id = pending_calls[pos].0.clone();
+                        paired = Some((pos, id));
+                    }
+                }
+                let Some((pos, call_id)) = paired else {
+                    // No assistant tool call can answer this result; sending an
+                    // orphan tool message would be rejected by chat templates.
+                    continue;
+                };
+                pending_calls[pos].1 = true;
                 out.push(json!({
                     "role": "tool",
-                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "tool_call_id": call_id,
                     "content": m.content
                 }));
                 // Chat Completions has no standard way to put an image inside a
-                // `tool` message, so tool-produced images (screen captures) follow
-                // as a user message carrying the image parts.
+                // `tool` message, so tool-produced images follow the tool run as
+                // a user message carrying the image parts.
                 if !m.images.is_empty() {
                     let mut parts = Vec::new();
                     for img in &m.images {
@@ -750,11 +823,12 @@ pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Val
                         .map(|l| format!("Image from tool result: {l}"))
                         .unwrap_or_else(|| "Image from tool result".into());
                     parts.push(json!({"type": "text", "text": caption}));
-                    out.push(json!({"role": "user", "content": parts}));
+                    deferred_images.push(json!({"role": "user", "content": parts}));
                 }
             }
         }
     }
+    flush_images(&mut out, &mut deferred_images);
     out
 }
 
@@ -895,13 +969,23 @@ mod tests {
             height: 5,
             label: Some("Monitor · 10×5".into()),
         };
-        let msgs = vec![ChatMessage::tool("call_1", "Screenshot captured").with_images(vec![img])];
+        let mut call = ChatMessage::assistant("");
+        call.tool_calls.push(ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "capture_screen".into(), arguments: "{}".into() },
+        });
+        let msgs = vec![
+            call,
+            ChatMessage::tool("call_1", "Screenshot captured").with_images(vec![img]),
+        ];
         let api = messages_to_api("", &msgs);
-        assert_eq!(api.len(), 2);
-        assert_eq!(api[0]["role"], "tool");
-        assert_eq!(api[0]["content"], "Screenshot captured");
-        assert_eq!(api[1]["role"], "user");
-        let parts = api[1]["content"].as_array().unwrap();
+        assert_eq!(api.len(), 3);
+        assert_eq!(api[1]["role"], "tool");
+        assert_eq!(api[1]["tool_call_id"], "call_1");
+        assert_eq!(api[1]["content"], "Screenshot captured");
+        assert_eq!(api[2]["role"], "user");
+        let parts = api[2]["content"].as_array().unwrap();
         assert_eq!(parts[0]["type"], "image_url");
         assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
         assert_eq!(parts[1]["type"], "text");
@@ -909,10 +993,87 @@ mod tests {
 
     #[test]
     fn tool_message_without_image_stays_text_only() {
-        let msgs = vec![ChatMessage::tool("call_1", "42")];
+        let mut call = ChatMessage::assistant("");
+        call.tool_calls.push(ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "calculator".into(), arguments: "{}".into() },
+        });
+        let msgs = vec![call, ChatMessage::tool("call_1", "42")];
         let api = messages_to_api("", &msgs);
-        assert_eq!(api.len(), 1);
-        assert_eq!(api[0]["role"], "tool");
+        assert_eq!(api.len(), 2);
+        assert_eq!(api[1]["role"], "tool");
+        assert_eq!(api[1]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn tool_images_are_deferred_until_the_tool_run_ends() {
+        let img = ImageAttachment {
+            mime: "image/png".into(),
+            data_b64: "AAAA".into(),
+            width: 10,
+            height: 5,
+            label: None,
+        };
+        let mut call = ChatMessage::assistant("");
+        for (id, name) in [("c1", "capture_screen"), ("c2", "calculator")] {
+            call.tool_calls.push(ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall { name: name.into(), arguments: "{}".into() },
+            });
+        }
+        let msgs = vec![
+            call,
+            ChatMessage::tool("c1", "shot").with_images(vec![img]),
+            ChatMessage::tool("c2", "4"),
+        ];
+        let api = messages_to_api("", &msgs);
+        let roles: Vec<&str> = api.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["assistant", "tool", "tool", "user"]);
+        assert_eq!(api[1]["tool_call_id"], "c1");
+        assert_eq!(api[2]["tool_call_id"], "c2");
+    }
+
+    #[test]
+    fn orphan_tool_result_is_dropped_and_blank_id_is_paired() {
+        let mut call = ChatMessage::assistant("");
+        call.tool_calls.push(ToolCall {
+            id: "call_9".into(),
+            kind: "function".into(),
+            function: FunctionCall { name: "calculator".into(), arguments: "{}".into() },
+        });
+        let msgs = vec![
+            ChatMessage::tool("", "42"),
+            call,
+            ChatMessage::tool("call_9", "7"),
+            ChatMessage::tool("call_missing", "orphan"),
+        ];
+        let api = messages_to_api("", &msgs);
+        // First result had a blank id but no preceding call: dropped. The
+        // result after the call keeps its call id; the trailing orphan is
+        // dropped rather than producing an unmatched tool message.
+        let roles: Vec<&str> = api.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["assistant", "tool"]);
+        assert_eq!(api[1]["tool_call_id"], "call_9");
+
+        // A blank id right after the call is paired with the pending call.
+        let api2 = messages_to_api("", &[msgs[1].clone(), ChatMessage::tool("", "result")]);
+        assert_eq!(api2[1]["tool_call_id"], "call_9");
+    }
+
+    #[test]
+    fn trailing_empty_placeholder_is_not_counted_or_serialized() {
+        let msgs = vec![ChatMessage::user("hi"), ChatMessage::assistant("")];
+        let (out, dropped) = trim_for_request(&msgs, 32768, 640, "sys", None, 0, VisionModel::Qwen35);
+        assert_eq!(out.len(), 1);
+        assert!(!dropped);
+        assert_eq!(crate::trace::outbound_summary(&out), "outbound: sys=0/0ch user=1/2ch asst=0/0ch tool=0/0ch (1 msgs)");
+        assert!(!crate::fastpath::RequestTemplate::new(
+            &crate::provider::ChatParams { model: "m".into(), temperature: 0.0, max_tokens: 8, reasoning_param: String::new(), reasoning_on_value: String::new(), reasoning_off_value: String::new(), reasoning: false, tools: false, image_max_tokens: 0 },
+            "sys",
+            None,
+        ).build_payload(&out, "now")["messages"].as_array().unwrap().iter().any(|m| m["role"] == "assistant"));
     }
 
     #[test]
@@ -999,7 +1160,7 @@ mod tests {
             height: 1000,
             label: Some(tag.into()),
         };
-        let mut msgs = vec![
+        let msgs = vec![
             ChatMessage::user("look").with_images(vec![img("old.png")]),
             ChatMessage::assistant("I see it."),
             ChatMessage::user("now this").with_images(vec![img("new.png")]),
@@ -1040,7 +1201,7 @@ mod tests {
             height: 1600,
             label: None,
         };
-        let mut msgs = vec![
+        let msgs = vec![
             ChatMessage::user("earlier question"),
             ChatMessage::assistant("earlier answer"),
             ChatMessage::user("look at this").with_images(vec![img]),

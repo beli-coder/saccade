@@ -178,31 +178,48 @@ pub fn forwarded_tools(available: &[Value], cfg: &EscalationConfig) -> Vec<Value
 /// Remove routing meta-tool calls from a copy of the history before it is sent
 /// to the escalation backend: the escalated model is not offered
 /// `request_more_tools`, `escalate_reasoning` or `return_to_primary` as history,
-/// and real tool calls, tool results and prior assistant/user turns survive
-/// intact. Returns how many calls were removed.
+/// their matching tool results are dropped with them, and real tool calls,
+/// tool results and prior assistant/user turns survive intact. Returns how
+/// many calls were removed.
 pub fn strip_routing_meta_history(messages: &mut Vec<ChatMessage>) -> usize {
     let mut removed = 0usize;
-    let mut emptied: Vec<usize> = Vec::new();
-    for (i, m) in messages.iter_mut().enumerate() {
-        let meta_only = !m.tool_calls.is_empty()
-            && m.tool_calls.iter().all(|c| is_routing_meta_tool(&c.function.name));
+    let mut removed_ids: Vec<String> = Vec::new();
+    for m in messages.iter_mut() {
         if m.tool_calls.iter().any(|c| is_routing_meta_tool(&c.function.name)) {
             let before = m.tool_calls.len();
+            for c in m.tool_calls.iter().filter(|c| is_routing_meta_tool(&c.function.name)) {
+                let id = c.id.trim();
+                if !id.is_empty() {
+                    removed_ids.push(id.to_string());
+                }
+            }
             m.tool_calls.retain(|c| !is_routing_meta_tool(&c.function.name));
             removed += before - m.tool_calls.len();
-            if meta_only && m.content.trim().is_empty() && m.reasoning.as_deref().unwrap_or("").trim().is_empty() {
-                emptied.push(i);
-            }
         }
     }
-    if !emptied.is_empty() {
-        let mut keep = Vec::with_capacity(messages.len());
-        for (i, m) in messages.drain(..).enumerate() {
-            if !emptied.contains(&i) {
-                keep.push(m);
-            }
-        }
-        *messages = keep;
+    if !removed_ids.is_empty() {
+        // A tool result that answered a removed meta call is an orphan now;
+        // chat templates reject those, so drop it with its call.
+        messages.retain(|m| {
+            !(m.role == Role::Tool
+                && m.tool_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| removed_ids.iter().any(|r| r == id))
+                    .is_some())
+        });
+    }
+    if removed > 0 {
+        // An assistant message whose only calls were meta-tools carries no
+        // content once they are gone; it is not conversation content.
+        messages.retain(|m| {
+            !(m.role == Role::Assistant
+                && m.tool_calls.is_empty()
+                && m.content.trim().is_empty()
+                && m.images.is_empty()
+                && m.reasoning.as_deref().unwrap_or("").trim().is_empty()
+                && m.tool_call_id.is_none())
+        });
     }
     removed
 }
@@ -391,7 +408,9 @@ pub fn build_payload(
         Some(m) if m.role == Role::Assistant
             && m.content.trim().is_empty()
             && m.tool_calls.is_empty()
+            && m.images.is_empty()
             && m.reasoning.as_deref().unwrap_or("").trim().is_empty()
+            && m.tool_call_id.is_none()
     ) {
         msgs.pop();
     }
@@ -1141,6 +1160,15 @@ impl EscalationClient {
                 continue;
             }
             let snippet: String = body.chars().take(300).collect();
+            // Structured, redacted view of the rejection: HTTP status plus a
+            // single-line truncated body (no headers, no credentials).
+            let flat = redact_error_body(&snippet);
+            crate::logging::warn(&format!(
+                "escalation http error: status={} body_chars={} body={}",
+                status.as_u16(),
+                body.chars().count(),
+                if flat.is_empty() { "-" } else { flat.as_str() }
+            ));
             let kind = if status.as_u16() >= 500 {
                 EscErrorKind::Http5xx
             } else {
@@ -1251,6 +1279,34 @@ impl EscalationClient {
             });
         }
     }
+}
+
+/// Single-line, bounded error-body text for logs: line breaks folded to spaces
+/// and long opaque runs (keys, tokens, base64) replaced so no secret can leak.
+fn redact_error_body(body: &str) -> String {
+    let flat = body.replace('\r', " ").replace('\n', " ").replace('\t', " ");
+    let mut out = String::new();
+    let mut run = String::new();
+    let opaque = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '=');
+    let flush = |run: &mut String, out: &mut String| {
+        if run.chars().count() >= 32 {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in flat.chars() {
+        if opaque(c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    let trimmed = out.trim();
+    trimmed.chars().take(300).collect()
 }
 
 fn friendly_error(e: &reqwest::Error) -> String {
@@ -1494,16 +1550,23 @@ TOOLS ARE ENABLED. escalate_reasoning is available.", Some(&full_tools()), Visio
     fn outbound_summary_lists_roles_chars_tools_model_and_effort() {
         let mut cfg = EscalationConfig::default();
         cfg.model = "mock-target".into();
+        let mut call = ChatMessage::assistant("");
+        call.tool_calls = vec![ToolCall {
+            id: "call_x".into(),
+            kind: "function".into(),
+            function: crate::chat::FunctionCall { name: "calculator".into(), arguments: "{}".into() },
+        }];
         let msgs = vec![
             ChatMessage::user("hi"),
             ChatMessage::assistant("hello there"),
+            call,
             ChatMessage::tool("call_x", "tool output text"),
             ChatMessage::user("next?"),
         ];
         let p = build_payload(&cfg, "high", 8192, None, &msgs, "SYS", Some(&full_tools()), VisionModel::Qwen35);
         let line = log_outbound(&cfg, &p);
         assert!(line.starts_with("escalation outbound: msg_count="), "{line}");
-        assert!(line.contains("roles=sys:3,user:2,asst:11,tool:16,user:5"), "{line}");
+        assert!(line.contains("roles=sys:3,user:2,asst:11,asst:0,tool:16,user:5"), "{line}");
         assert!(line.contains("tools=24"), "{line}");
         assert!(line.contains("web_search"), "{line}");
         assert!(line.contains("model=mock-target"), "{line}");
@@ -1551,6 +1614,28 @@ TOOLS ARE ENABLED. escalate_reasoning is available.", Some(&full_tools()), Visio
         assert_eq!(msgs[2].tool_calls.len(), 1);
         assert_eq!(msgs[2].tool_calls[0].function.name, "calculator");
         assert_eq!(msgs[3].tool_call_id.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn routing_meta_tool_results_are_dropped_with_their_calls() {
+        let mut meta_call = ChatMessage::assistant("");
+        meta_call.tool_calls = vec![ToolCall {
+            id: "m1".into(),
+            kind: "function".into(),
+            function: crate::chat::FunctionCall { name: "escalate_reasoning".into(), arguments: "{}".into() },
+        }];
+        let mut msgs = vec![
+            ChatMessage::user("u1"),
+            meta_call,
+            ChatMessage::tool("m1", "meta result"),
+            ChatMessage::user("u2"),
+        ];
+        let removed = strip_routing_meta_history(&mut msgs);
+        assert_eq!(removed, 1);
+        let roles: Vec<Role> = msgs.iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, vec![Role::User, Role::User]);
+        let api = crate::chat::messages_to_api("", &msgs);
+        assert!(!api.iter().any(|m| m["role"] == "tool"));
     }
 
     #[test]
