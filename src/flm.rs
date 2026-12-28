@@ -18,7 +18,12 @@
 use crate::config::BackendConfig;
 
 pub const DEFAULT_EXECUTABLE: &str = "flm";
-pub const DEFAULT_ARGUMENTS: &str = "serve {model} -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 -r 3";
+/// Shipped through prealpha.17; kept so config migration can replace only an
+/// unmodified copy.
+pub const PRIOR_DEFAULT_ARGUMENTS: &str = "serve {model} -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 -r 3";
+/// `--img-pre-resize 0` = keep the original image size; FLM's own Qwen3.5
+/// `max_pixels` cap (16,777,216 px) then does the only downscale.
+pub const DEFAULT_ARGUMENTS: &str = "serve {model} -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 --img-pre-resize 0";
 pub const DEFAULT_FLM_PORT: u16 = 52625;
 
 /// Split an argument template into argv, honouring double quotes.
@@ -467,7 +472,7 @@ mod tests {
         assert_eq!(l.exe, "flm");
         assert_eq!(
             l.command_line(),
-            "flm serve qwen3.5-dflash2:9b -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 -r 3"
+            "flm serve qwen3.5-dflash2:9b -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 --img-pre-resize 0"
         );
     }
 

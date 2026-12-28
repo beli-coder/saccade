@@ -1371,12 +1371,13 @@ impl SaccadeApp {
             s.format,
             s.jpeg_quality,
             s.max_edge,
+            s.max_pixels,
             Some(label.to_string()),
         ) {
             Ok(att) => {
                 let shown_label = if label.is_empty() { "screen capture" } else { label };
                 logging::info(&format!(
-                    "attachment: {} raw {}×{} → sent {}×{} {} ~{} KB (max_edge {}, q{})",
+                    "attachment: {} raw {}×{} → sent {}×{} {} ~{} KB (max_edge {}, max_pixels {}, q{})",
                     shown_label,
                     image.width(),
                     image.height(),
@@ -1385,6 +1386,7 @@ impl SaccadeApp {
                     att.mime,
                     attachment_kb(&att),
                     s.max_edge,
+                    s.max_pixels,
                     s.jpeg_quality
                 ));
                 self.status = Some(format!(
@@ -1426,7 +1428,7 @@ impl SaccadeApp {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "image".into());
-        match attachments::encode_file(path, s.format, s.jpeg_quality, s.max_edge, Some(name.clone())) {
+        match attachments::encode_file(path, s.format, s.jpeg_quality, s.max_edge, s.max_pixels, Some(name.clone())) {
             Ok(att) => {
                 self.status = Some(format!("Attached {name} ({}×{})", att.width, att.height));
                 self.attachments.push(att);
@@ -1578,7 +1580,7 @@ impl SaccadeApp {
         let think_val = if b.reasoning { b.reasoning_on_value.trim() } else { b.reasoning_off_value.trim() };
         let think_sent = !think_param.is_empty() && template.has_reasoning_field(think_param);
         logging::info(&format!(
-            "request sampling: fields=[{}] tools={} think_field={} configured_toggle={} reasoning_on={} response_format=absent top_p=absent top_k=absent min_p=absent penalties=absent history_cap={} context_tokens={} screenshot_max_edge={}",
+            "request sampling: fields=[{}] tools={} think_field={} configured_toggle={} reasoning_on={} response_format=absent top_p=absent top_k=absent min_p=absent penalties=absent history_cap={} context_tokens={} screenshot_max_edge={} screenshot_max_pixels={}",
             template.body_fields_summary(),
             tool_specs.as_ref().map(|t| t.len()).unwrap_or(0),
             if think_sent {
@@ -1594,7 +1596,7 @@ impl SaccadeApp {
                 format!("{}/on={}/off={}", think_param, b.reasoning_on_value.trim(), b.reasoning_off_value.trim())
             },
             b.reasoning,
-            self.config.history.max_tokens, b.context_tokens, self.config.screenshot.max_edge,
+            self.config.history.max_tokens, b.context_tokens, self.config.screenshot.max_edge, self.config.screenshot.max_pixels,
         ));
         let body = match template.build_bytes(&trimmed, &live_time) {
             Ok(b) => b,
@@ -1856,11 +1858,12 @@ impl SaccadeApp {
                     s.format,
                     s.jpeg_quality,
                     s.max_edge,
+                    s.max_pixels,
                     Some(cap.label.clone()),
                 ) {
                     Ok(att) => {
                         logging::info(&format!(
-                            "screen capture tool: {} raw {}×{} → sent {}×{} {} ~{} KB (max_edge {}, q{})",
+                            "screen capture tool: {} raw {}×{} → sent {}×{} {} ~{} KB (max_edge {}, max_pixels {}, q{})",
                             cap.label,
                             cap.image.width(),
                             cap.image.height(),
@@ -1869,6 +1872,7 @@ impl SaccadeApp {
                             att.mime,
                             attachment_kb(&att),
                             s.max_edge,
+                            s.max_pixels,
                             s.jpeg_quality
                         ));
                         let text = format!(
@@ -2237,6 +2241,24 @@ impl SaccadeApp {
                             ui.add(egui::DragValue::new(&mut d.screenshot.jpeg_quality).range(1..=100));
                             ui.label("Max edge (px)");
                             ui.add(egui::DragValue::new(&mut d.screenshot.max_edge).range(200..=8000));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Max area");
+                            let mut mp = d.screenshot.max_pixels as f32 / 1_048_576.0;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut mp)
+                                        .speed(0.5)
+                                        .range(0.0625..=64.0)
+                                        .suffix(" MP"),
+                                )
+                                .on_hover_text(
+                                    "Pixel-area cap (width × height). Default 16 MP matches FastFlowLM's Qwen3.5 vision limit; images are scaled down preserving aspect ratio to fit both caps.",
+                                )
+                                .changed()
+                            {
+                                d.screenshot.max_pixels = (mp * 1_048_576.0).round() as u32;
+                            }
                         });
                         ui.checkbox(&mut d.screenshot.include_window_metadata, "Include window name in attachment label");
                     });

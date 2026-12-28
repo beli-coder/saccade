@@ -11,13 +11,15 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 use crate::chat::ImageAttachment;
 use crate::config::ScreenshotFormat;
 
-/// Scale down so the longest edge is at most `max_edge`; then encode as JPEG/PNG
-/// and base64-wrap the bytes into an `ImageAttachment`.
+/// Scale down so the longest edge is at most `max_edge` and the pixel area is
+/// at most `max_pixels`; then encode as JPEG/PNG and base64-wrap the bytes into
+/// an `ImageAttachment`.
 pub fn encode_image(
     image: &RgbaImage,
     format: ScreenshotFormat,
     jpeg_quality: u8,
     max_edge: u32,
+    max_pixels: u32,
     label: Option<String>,
 ) -> Result<ImageAttachment, String> {
     if image.width() == 0 || image.height() == 0 {
@@ -25,12 +27,23 @@ pub fn encode_image(
     }
     let mut dynimg = DynamicImage::ImageRgba8(image.clone());
     let longest = image.width().max(image.height());
-    if max_edge >= 64 && longest > max_edge {
-        let scale = max_edge as f32 / longest as f32;
+    let edge_scale = if max_edge >= 64 && longest > max_edge {
+        max_edge as f32 / longest as f32
+    } else {
+        1.0
+    };
+    let area = image.width() as f64 * image.height() as f64;
+    let pixel_scale = if max_pixels > 0 && area > max_pixels as f64 {
+        (max_pixels as f64 / area).sqrt() as f32
+    } else {
+        1.0
+    };
+    let scale = edge_scale.min(pixel_scale).min(1.0);
+    if scale < 1.0 {
         let nw = ((image.width() as f32 * scale).round() as u32).max(1);
         let nh = ((image.height() as f32 * scale).round() as u32).max(1);
         // CatmullRom keeps small text sharper than Triangle/bilinear when a
-        // full monitor or large window is scaled down to max_edge.
+        // full monitor or large window is scaled down to max_edge/max_pixels.
         dynimg = dynimg.resize_exact(nw, nh, FilterType::CatmullRom);
     }
     let (w, h) = (dynimg.width(), dynimg.height());
@@ -68,6 +81,7 @@ pub fn encode_file(
     format: ScreenshotFormat,
     jpeg_quality: u8,
     max_edge: u32,
+    max_pixels: u32,
     label: Option<String>,
 ) -> Result<ImageAttachment, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -77,7 +91,7 @@ pub fn encode_file(
     let dynimg = image::load_from_memory(&bytes)
         .map_err(|e| format!("{} is not a PNG or JPEG image ({e})", path.display()))?;
     let rgba = dynimg.to_rgba8();
-    encode_image(&rgba, format, jpeg_quality, max_edge, label)
+    encode_image(&rgba, format, jpeg_quality, max_edge, max_pixels, label)
 }
 
 /// Decode the base64 payload back into an RGBA image (used for previews).
@@ -104,7 +118,7 @@ mod tests {
     #[test]
     fn encodes_jpeg_with_cap() {
         let img = sample(600, 300);
-        let att = encode_image(&img, ScreenshotFormat::Jpeg, 70, 300, Some("test".into())).unwrap();
+        let att = encode_image(&img, ScreenshotFormat::Jpeg, 70, 300, 100_000_000, Some("test".into())).unwrap();
         assert_eq!(att.mime, "image/jpeg");
         assert_eq!((att.width, att.height), (300, 150));
         assert_eq!(att.label.as_deref(), Some("test"));
@@ -115,15 +129,31 @@ mod tests {
     #[test]
     fn encodes_png_without_upscale() {
         let img = sample(64, 48);
-        let att = encode_image(&img, ScreenshotFormat::Png, 80, 1600, None).unwrap();
+        let att = encode_image(&img, ScreenshotFormat::Png, 80, 1600, 100_000_000, None).unwrap();
         assert_eq!(att.mime, "image/png");
         assert_eq!((att.width, att.height), (64, 48));
         assert!(att.data_b64.starts_with("iVBOR"));
     }
 
     #[test]
+    fn pixel_area_cap_scales_preserving_aspect() {
+        let img = sample(2000, 1000);
+        let att = encode_image(&img, ScreenshotFormat::Jpeg, 70, 8000, 1_000_000, None).unwrap();
+        assert!((att.width, att.height) == (1414, 707), "got {}x{}", att.width, att.height);
+        assert!((att.width as u64 * att.height as u64) <= 1_000_000);
+        assert!((att.width as u64 * att.height as u64) > 990_000);
+    }
+
+    #[test]
+    fn edge_cap_still_applies_when_area_is_under_cap() {
+        let img = sample(600, 300);
+        let att = encode_image(&img, ScreenshotFormat::Jpeg, 70, 300, 16_777_216, None).unwrap();
+        assert_eq!((att.width, att.height), (300, 150));
+    }
+
+    #[test]
     fn rejects_empty_image() {
         let img = RgbaImage::new(0, 0);
-        assert!(encode_image(&img, ScreenshotFormat::Jpeg, 80, 800, None).is_err());
+        assert!(encode_image(&img, ScreenshotFormat::Jpeg, 80, 800, 100_000_000, None).is_err());
     }
 }

@@ -81,6 +81,19 @@ pub const DEFAULT_MODEL: &str = "qwen3.5-dflash2:9b";
 /// Previous shipped default model (pre-v5 configs), kept for migration.
 pub const OLD_DEFAULT_MODEL: &str = "nemotron-3.5-bolt-e4b-dflash";
 
+/// Screenshot caps from prealpha.18 onward. The edge cap is high enough that
+/// normal native captures pass through; the pixel-area cap matches the
+/// FastFlowLM Qwen3.5 vision package's `QWEN3_5_LONGEST_EDGE` (16,777,216 px).
+pub const DEFAULT_SCREENSHOT_MAX_EDGE: u32 = 8000;
+pub const DEFAULT_SCREENSHOT_MAX_PIXELS: u32 = 16_777_216;
+/// Shipped default through prealpha.17; replaced only when unchanged.
+pub const PRIOR_SCREENSHOT_MAX_EDGE: u32 = 1024;
+
+/// Saccade's client-side request budget now matches the FLM launch's `-c 32768`.
+pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
+/// Shipped default through prealpha.17 (smaller than FLM's actual context).
+pub const PRIOR_DEFAULT_CONTEXT_TOKENS: u32 = 8_192;
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir()
         .or_else(dirs::config_dir)
@@ -147,7 +160,7 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 8;
+pub const CONFIG_VERSION: u32 = 9;
 
 impl Config {
     /// Version 1 -> 2: FastFlowLM auto-start became a real feature. v1 files
@@ -274,6 +287,27 @@ impl Config {
             }
             self.version = 8;
         }
+        if self.version < 9 {
+            // Version 8 -> 9: screenshots were sent at a 1024 px long edge and
+            // FLM was launched with `-r 3` (a 1080 px height pre-resize). Both
+            // are raised to FLM's Qwen3.5 limit: no edge cap for normal
+            // captures, a 16 MP area cap, and original-size pre-resize (`-r 0`).
+            // Replace only the exact untouched defaults; custom values survive.
+            if self.screenshot.max_edge == PRIOR_SCREENSHOT_MAX_EDGE {
+                self.screenshot.max_edge = DEFAULT_SCREENSHOT_MAX_EDGE;
+            }
+            let default_flm_launch = self.backend.arguments.trim() == crate::flm::PRIOR_DEFAULT_ARGUMENTS
+                || self.backend.arguments.trim() == crate::flm::DEFAULT_ARGUMENTS;
+            if self.backend.arguments.trim() == crate::flm::PRIOR_DEFAULT_ARGUMENTS {
+                self.backend.arguments = crate::flm::DEFAULT_ARGUMENTS.into();
+            }
+            // The client budget was 8192 while the default FLM launch already
+            // used -c 32768. Follow the launch only when it is the shipped one.
+            if default_flm_launch && self.backend.context_tokens == PRIOR_DEFAULT_CONTEXT_TOKENS {
+                self.backend.context_tokens = DEFAULT_CONTEXT_TOKENS;
+            }
+            self.version = 9;
+        }
     }
 
     /// Load a config file. Missing file -> defaults (no warning). Invalid file ->
@@ -340,6 +374,9 @@ impl Config {
         }
         if self.screenshot.max_edge < 200 || self.screenshot.max_edge > 8000 {
             errs.push("screenshot.max_edge must be between 200 and 8000".into());
+        }
+        if self.screenshot.max_pixels < 65_536 || self.screenshot.max_pixels > 67_108_864 {
+            errs.push("screenshot.max_pixels must be between 65536 and 67108864".into());
         }
         if !(3..=120).contains(&self.tools.sympy_timeout_s) {
             errs.push("tools.sympy_timeout_s must be between 3 and 120".into());
@@ -487,7 +524,7 @@ impl Default for BackendConfig {
             base_url: DEFAULT_BASE_URL.into(),
             model: DEFAULT_MODEL.into(),
             api_key: None,
-            context_tokens: 8192,
+            context_tokens: DEFAULT_CONTEXT_TOKENS,
             max_tokens: 640,
             temperature: 0.0,
             thinking_temperature: 1.0,
@@ -576,9 +613,13 @@ impl Default for ScreenshotFormat {
 pub struct ScreenshotConfig {
     pub format: ScreenshotFormat,
     pub jpeg_quality: u8,
-    /// Longest edge of the encoded image. 1024 px keeps text readable while
-    /// cutting image tokens roughly in half versus 1600 px.
+    /// Longest edge of the encoded image. Default 8000 px: normal native
+    /// captures are not downscaled before sending.
     pub max_edge: u32,
+    /// Maximum encoded pixel area (width * height). Default 16,777,216 px,
+    /// matching the FastFlowLM Qwen3.5 vision package's limit. If either cap
+    /// would be exceeded the image is scaled down preserving aspect ratio.
+    pub max_pixels: u32,
     pub include_window_metadata: bool,
 }
 
@@ -587,7 +628,8 @@ impl Default for ScreenshotConfig {
         Self {
             format: ScreenshotFormat::Jpeg,
             jpeg_quality: 80,
-            max_edge: 1024,
+            max_edge: DEFAULT_SCREENSHOT_MAX_EDGE,
+            max_pixels: DEFAULT_SCREENSHOT_MAX_PIXELS,
             include_window_metadata: true,
         }
     }
@@ -973,7 +1015,7 @@ mod tests {
         cfg.migrate();
         assert_eq!(cfg.version, CONFIG_VERSION);
         assert_eq!(cfg.system_prompt, DEFAULT_SYSTEM_PROMPT);
-        assert_eq!(cfg.screenshot.max_edge, 1024);
+        assert_eq!(cfg.screenshot.max_edge, DEFAULT_SCREENSHOT_MAX_EDGE);
         assert_eq!(cfg.research.max_chars_per_source, 2500);
 
         let mut typo = Config::default();
@@ -991,8 +1033,49 @@ mod tests {
         assert_eq!(custom.system_prompt, "My own prompt.");
         // Untouched numeric defaults still migrate; a custom prompt alone does
         // not pin the old media caps.
-        assert_eq!(custom.screenshot.max_edge, 1024);
+        assert_eq!(custom.screenshot.max_edge, DEFAULT_SCREENSHOT_MAX_EDGE);
         assert_eq!(custom.research.max_chars_per_source, 2500);
+    }
+
+    #[test]
+    fn v8_config_raises_screenshot_resolution_and_flm_pre_resize() {
+        let mut cfg = Config::default();
+        cfg.version = 8;
+        cfg.screenshot.max_edge = PRIOR_SCREENSHOT_MAX_EDGE;
+        cfg.backend.arguments = crate::flm::PRIOR_DEFAULT_ARGUMENTS.into();
+        cfg.backend.context_tokens = PRIOR_DEFAULT_CONTEXT_TOKENS;
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.screenshot.max_edge, DEFAULT_SCREENSHOT_MAX_EDGE);
+        assert_eq!(cfg.screenshot.max_pixels, DEFAULT_SCREENSHOT_MAX_PIXELS);
+        assert_eq!(cfg.backend.arguments, crate::flm::DEFAULT_ARGUMENTS);
+        assert!(cfg.backend.arguments.contains("--img-pre-resize 0"));
+        assert_eq!(cfg.backend.context_tokens, DEFAULT_CONTEXT_TOKENS);
+
+        // Custom caps/flags survive migration.
+        let mut custom = Config::default();
+        custom.version = 8;
+        custom.screenshot.max_edge = 1280;
+        custom.backend.arguments =
+            "serve {model} -c 32768 --img-pre-resize 3 --prefix-cache-mb 2048".into();
+        custom.backend.context_tokens = PRIOR_DEFAULT_CONTEXT_TOKENS;
+        custom.migrate();
+        assert_eq!(custom.screenshot.max_edge, 1280);
+        assert_eq!(
+            custom.backend.arguments,
+            "serve {model} -c 32768 --img-pre-resize 3 --prefix-cache-mb 2048"
+        );
+        assert_eq!(custom.backend.context_tokens, PRIOR_DEFAULT_CONTEXT_TOKENS);
+    }
+
+    #[test]
+    fn old_config_without_max_pixels_gets_the_16mp_default() {
+        // A TOML file whose [screenshot] predates max_pixels.
+        let text2 = "version = 8\n[screenshot]\nformat = \"jpeg\"\njpeg_quality = 80\nmax_edge = 1024\ninclude_window_metadata = true\n";
+        let mut parsed: Config = toml::from_str(text2).unwrap();
+        assert_eq!(parsed.screenshot.max_pixels, DEFAULT_SCREENSHOT_MAX_PIXELS);
+        parsed.migrate();
+        assert_eq!(parsed.screenshot.max_edge, DEFAULT_SCREENSHOT_MAX_EDGE);
     }
 
     #[test]

@@ -269,8 +269,19 @@ pub fn inject_live_time(api_messages: &mut [Value], line: &str) {
     }
 }
 
-pub fn estimate_image_tokens(_image: &ImageAttachment) -> u32 {
-    512
+/// Qwen3.5 vision token estimate: FLM rounds each side to a multiple of 32 px
+/// (patch 16 × merge 2; `nearbyint`, ties to even), and one 32×32 block becomes
+/// one soft token. 1280×720 -> 880 soft tokens + 2 image markers = 882, matching
+/// FLM's docs. 1024×640 -> 642, 2560×1600 -> 4002, 4096×4096 -> 16,386.
+pub fn estimate_image_tokens(image: &ImageAttachment) -> u32 {
+    fn round32(v: u32) -> u32 {
+        let blocks = (v.max(1) as f32 / 32.0).round_ties_even();
+        ((blocks * 32.0) as u32).max(32)
+    }
+    let w = round32(image.width) as u64;
+    let h = round32(image.height) as u64;
+    let soft = ((w * h) / 1024).max(1) as u32;
+    soft + 2
 }
 
 pub fn estimate_message_tokens(msg: &ChatMessage) -> u32 {
@@ -526,18 +537,24 @@ pub fn trim_for_request(
     let reserved = estimate_tokens_text(system_prompt)
         + tools.map(estimate_tools_tokens).unwrap_or(0)
         + REQUEST_SAFETY_TOKENS;
-    let mut budget = context_tokens
+    let context_budget = context_tokens
         .saturating_sub(max_tokens)
         .saturating_sub(reserved)
         .max(128);
-    if history_cap_tokens > 0 {
-        budget = budget.min(history_cap_tokens);
-    }
     let mut out = messages.to_vec();
     let before = out.len();
     // Stale screenshots from earlier turns are not resent; the current turn's
     // images stay.
     drop_stale_images(&mut out);
+    // `history_cap_tokens` limits prior conversation only: the current turn's
+    // text/image/tool messages still count against the real context budget.
+    let last_user = out.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+    let current_tokens = estimate_messages_tokens(&out[last_user..]);
+    let budget = if history_cap_tokens > 0 {
+        context_budget.min(current_tokens.saturating_add(history_cap_tokens))
+    } else {
+        context_budget
+    };
     trim_to_budget(&mut out, budget);
     // A single huge tool result can still exceed what is left of the budget:
     // cap each tool message at a few characters per remaining token.
@@ -649,6 +666,15 @@ mod tests {
         assert_eq!(api[0]["role"], "system");
         assert_eq!(api[1]["content"], "hi");
         assert_eq!(api[2]["content"], "hello");
+    }
+
+    #[test]
+    fn image_token_estimate_matches_qwen35_grid() {
+        let img = |w, h| ImageAttachment { mime: "image/jpeg".into(), data_b64: String::new(), width: w, height: h, label: None };
+        assert_eq!(estimate_image_tokens(&img(1280, 720)), 882);
+        assert_eq!(estimate_image_tokens(&img(1024, 640)), 642);
+        assert_eq!(estimate_image_tokens(&img(2560, 1600)), 4002);
+        assert_eq!(estimate_image_tokens(&img(4096, 4096)), 16_386);
     }
 
     #[test]
@@ -866,8 +892,32 @@ mod tests {
         let (capped, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 300);
         assert!(unbounded.len() > capped.len());
         assert_eq!(capped.last().unwrap().content, msgs.last().unwrap().content);
-        let hist: Vec<_> = capped.iter().take(capped.len() - 1).collect();
-        assert!(estimate_messages_tokens(&hist.iter().map(|m| (*m).clone()).collect::<Vec<_>>()) <= 300);
+        // Prior conversation (everything before the newest user message) is
+        // capped at 300; the newest exchange itself is kept whole.
+        let last_user = capped.iter().rposition(|m| m.role == Role::User).unwrap();
+        let prior = capped[..last_user].to_vec();
+        assert!(estimate_messages_tokens(&prior) <= 300);
+    }
+
+    #[test]
+    fn current_image_tokens_do_not_eat_the_history_cap() {
+        let img = ImageAttachment {
+            mime: "image/jpeg".into(),
+            data_b64: "AAAA".into(),
+            width: 2560,
+            height: 1600,
+            label: None,
+        };
+        let mut msgs = vec![
+            ChatMessage::user("earlier question"),
+            ChatMessage::assistant("earlier answer"),
+            ChatMessage::user("look at this").with_images(vec![img]),
+        ];
+        // 2560x1600 is ~4002 image tokens; with context 32768 the 1024-token
+        // history cap must still leave room for the earlier exchange.
+        let (out, _) = trim_for_request(&msgs, 32768, 640, "sys", None, 1024);
+        assert_eq!(out.len(), 3, "earlier exchange stays under the history cap");
+        assert_eq!(out[2].images.len(), 1);
     }
 
     #[test]

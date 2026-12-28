@@ -69,16 +69,16 @@ fn print_breakdown() {
             *px = image::Rgba([(x % 256) as u8, ((x / 7 + y) % 256) as u8, 128, 255]);
         }
         let att = saccade::attachments::encode_image(
-            &img, cfg.screenshot.format, cfg.screenshot.jpeg_quality, cfg.screenshot.max_edge, Some("sample".into())
+            &img, cfg.screenshot.format, cfg.screenshot.jpeg_quality, cfg.screenshot.max_edge, cfg.screenshot.max_pixels, Some("sample".into())
         ).unwrap();
         let bytes = (att.data_b64.len() as f64 * 3.0 / 4.0) as usize;
         println!("-- image {w}x{h} -> sent {}x{} {} jpeg ~{} KB, b64 {} chars, Saccade est {} tok",
             att.width, att.height, att.mime, bytes / 1024, att.data_b64.len(), chat::estimate_image_tokens(&att));
     }
     let att = ImageAttachment { mime: "image/jpeg".into(), data_b64: "A".repeat(1000), width: 1600, height: 1000, label: Some("screenshot".into()) };
-    println!("-- sample image in history: est {} tok (fixed guess)", chat::estimate_image_tokens(&att));
+    println!("-- sample image in history: est {} tok (Qwen3.5 32-px grid)", chat::estimate_image_tokens(&att));
 
-    let ctx: u32 = 8192;
+    let ctx: u32 = cfg.backend.context_tokens;
     let max: u32 = cfg.backend.max_tokens;
     let reserved = estimate_tokens_text(&sys) + estimate_tools_tokens(&specs) + chat::REQUEST_SAFETY_TOKENS;
     let budget = ctx.saturating_sub(max).saturating_sub(reserved).max(128);
