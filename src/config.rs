@@ -81,13 +81,21 @@ pub const DEFAULT_MODEL: &str = "qwen3.5-dflash2:9b";
 /// Previous shipped default model (pre-v5 configs), kept for migration.
 pub const OLD_DEFAULT_MODEL: &str = "nemotron-3.5-bolt-e4b-dflash";
 
-/// Screenshot caps from prealpha.18 onward. The edge cap is high enough that
-/// normal native captures pass through; the pixel-area cap matches the
-/// FastFlowLM Qwen3.5 vision package's `QWEN3_5_LONGEST_EDGE` (16,777,216 px).
-pub const DEFAULT_SCREENSHOT_MAX_EDGE: u32 = 8000;
-pub const DEFAULT_SCREENSHOT_MAX_PIXELS: u32 = 16_777_216;
+/// Screenshot caps from prealpha.19 onward: a 2K target (2560 px long edge,
+/// at most 4,096,000 px = 2560x1600). FLM's 2K benchmark resolution is
+/// 2560x1440; the area cap also lets a 16:10 2K screen pass through untouched.
+pub const DEFAULT_SCREENSHOT_MAX_EDGE: u32 = 2560;
+pub const DEFAULT_SCREENSHOT_MAX_PIXELS: u32 = 4_096_000;
 /// Shipped default through prealpha.17; replaced only when unchanged.
 pub const PRIOR_SCREENSHOT_MAX_EDGE: u32 = 1024;
+/// Shipped default in prealpha.18 only (16 MP); raised cap lowered to 2K.
+pub const PREALPHA18_SCREENSHOT_MAX_EDGE: u32 = 8000;
+pub const PREALPHA18_SCREENSHOT_MAX_PIXELS: u32 = 16_777_216;
+/// Gemma 4 / Nemotron Bolt E4B visual token budget sent as FLM's
+/// `image-max-tokens` (allowed 70/140/280/560/1120; 0 = leave the model
+/// default, which is 280). 1120 is the largest budget and the only one that
+/// reaches ~2K (about 2112x1200 for a 2560x1440 capture).
+pub const DEFAULT_GEMMA4_IMAGE_TOKENS: u32 = 1120;
 
 /// Saccade's client-side request budget now matches the FLM launch's `-c 32768`.
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
@@ -160,7 +168,7 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 9;
+pub const CONFIG_VERSION: u32 = 10;
 
 impl Config {
     /// Version 1 -> 2: FastFlowLM auto-start became a real feature. v1 files
@@ -308,6 +316,19 @@ impl Config {
             }
             self.version = 9;
         }
+        if self.version < 10 {
+            // Version 9 -> 10: prealpha.18 briefly defaulted screenshots to
+            // 8000 px / 16 MP. The owner's target is 2K (2560 px long edge,
+            // at most 4,096,000 px). Only the untouched prealpha.18 defaults
+            // are replaced; a custom cap survives.
+            if self.screenshot.max_edge == PREALPHA18_SCREENSHOT_MAX_EDGE {
+                self.screenshot.max_edge = DEFAULT_SCREENSHOT_MAX_EDGE;
+            }
+            if self.screenshot.max_pixels == PREALPHA18_SCREENSHOT_MAX_PIXELS {
+                self.screenshot.max_pixels = DEFAULT_SCREENSHOT_MAX_PIXELS;
+            }
+            self.version = 10;
+        }
     }
 
     /// Load a config file. Missing file -> defaults (no warning). Invalid file ->
@@ -377,6 +398,9 @@ impl Config {
         }
         if self.screenshot.max_pixels < 65_536 || self.screenshot.max_pixels > 67_108_864 {
             errs.push("screenshot.max_pixels must be between 65536 and 67108864".into());
+        }
+        if !matches!(self.screenshot.image_max_tokens, 0 | 70 | 140 | 280 | 560 | 1120) {
+            errs.push("screenshot.image_max_tokens must be 0, 70, 140, 280, 560 or 1120".into());
         }
         if !(3..=120).contains(&self.tools.sympy_timeout_s) {
             errs.push("tools.sympy_timeout_s must be between 3 and 120".into());
@@ -613,13 +637,18 @@ impl Default for ScreenshotFormat {
 pub struct ScreenshotConfig {
     pub format: ScreenshotFormat,
     pub jpeg_quality: u8,
-    /// Longest edge of the encoded image. Default 8000 px: normal native
-    /// captures are not downscaled before sending.
+    /// Longest edge of the encoded image. Default 2560 px (2K wide): a 2K
+    /// screen passes through untouched and 4K screenshots are downscaled.
     pub max_edge: u32,
-    /// Maximum encoded pixel area (width * height). Default 16,777,216 px,
-    /// matching the FastFlowLM Qwen3.5 vision package's limit. If either cap
-    /// would be exceeded the image is scaled down preserving aspect ratio.
+    /// Maximum encoded pixel area (width * height). Default 4,096,000 px
+    /// (2560x1600). If either cap would be exceeded the image is scaled down
+    /// preserving aspect ratio.
     pub max_pixels: u32,
+    /// FLM `image-max-tokens` for Gemma 4 family models (Gemma4 / Nemotron
+    /// Bolt E4B, whose vision tower uses Gemma 4's variable image resolution).
+    /// Allowed: 0, 70, 140, 280, 560, 1120. 0 = omit and use the model default
+    /// (280). Sent only for Gemma4/Nemotron models; other models ignore it.
+    pub image_max_tokens: u32,
     pub include_window_metadata: bool,
 }
 
@@ -630,6 +659,7 @@ impl Default for ScreenshotConfig {
             jpeg_quality: 80,
             max_edge: DEFAULT_SCREENSHOT_MAX_EDGE,
             max_pixels: DEFAULT_SCREENSHOT_MAX_PIXELS,
+            image_max_tokens: DEFAULT_GEMMA4_IMAGE_TOKENS,
             include_window_metadata: true,
         }
     }
@@ -990,6 +1020,7 @@ mod tests {
             reasoning_off_value: b.reasoning_off_value.clone(),
             reasoning: b.reasoning,
             tools: false,
+            image_max_tokens: 0,
         };
         let t = crate::fastpath::RequestTemplate::new(&params, "sys", None);
         assert!(t.body_fields_summary().contains("think=false"));
@@ -1069,13 +1100,41 @@ mod tests {
     }
 
     #[test]
-    fn old_config_without_max_pixels_gets_the_16mp_default() {
+    fn old_config_without_max_pixels_gets_the_2k_default() {
         // A TOML file whose [screenshot] predates max_pixels.
         let text2 = "version = 8\n[screenshot]\nformat = \"jpeg\"\njpeg_quality = 80\nmax_edge = 1024\ninclude_window_metadata = true\n";
         let mut parsed: Config = toml::from_str(text2).unwrap();
         assert_eq!(parsed.screenshot.max_pixels, DEFAULT_SCREENSHOT_MAX_PIXELS);
         parsed.migrate();
         assert_eq!(parsed.screenshot.max_edge, DEFAULT_SCREENSHOT_MAX_EDGE);
+        assert_eq!(parsed.screenshot.image_max_tokens, DEFAULT_GEMMA4_IMAGE_TOKENS);
+    }
+
+    #[test]
+    fn v9_16mp_default_is_lowered_to_2k_but_custom_survives() {
+        let mut cfg = Config::default();
+        cfg.version = 9;
+        cfg.screenshot.max_edge = PREALPHA18_SCREENSHOT_MAX_EDGE;
+        cfg.screenshot.max_pixels = PREALPHA18_SCREENSHOT_MAX_PIXELS;
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.screenshot.max_edge, DEFAULT_SCREENSHOT_MAX_EDGE);
+        assert_eq!(cfg.screenshot.max_pixels, DEFAULT_SCREENSHOT_MAX_PIXELS);
+
+        let mut custom = Config::default();
+        custom.version = 9;
+        custom.screenshot.max_edge = 4096;
+        custom.screenshot.max_pixels = PREALPHA18_SCREENSHOT_MAX_PIXELS;
+        custom.migrate();
+        assert_eq!(custom.screenshot.max_edge, 4096);
+        assert_eq!(custom.screenshot.max_pixels, DEFAULT_SCREENSHOT_MAX_PIXELS);
+
+        // Defaults now describe a 2K target.
+        let d = Config::default();
+        assert_eq!(d.screenshot.max_edge, 2560);
+        assert_eq!(d.screenshot.max_pixels, 4_096_000);
+        assert_eq!(d.screenshot.image_max_tokens, 1120);
+        assert!(d.validate().is_empty(), "{:?}", d.validate());
     }
 
     #[test]

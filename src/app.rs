@@ -1510,6 +1510,13 @@ impl SaccadeApp {
         // Effective temperature follows the thinking mode (FLM verified
         // fastest: 0.0 non-thinking, 1.0 thinking).
         let temperature = if b.reasoning { b.thinking_temperature } else { b.temperature };
+        // Image geometry follows the served model: Qwen3.5's 32-px grid, or
+        // Gemma 4's (Gemma4 / Nemotron Bolt E4B) 48-px grid and token budget.
+        let vision = crate::chat::VisionModel::for_model(&b.model, self.config.screenshot.image_max_tokens);
+        let image_max_tokens = match vision {
+            crate::chat::VisionModel::Gemma4 { budget } if self.config.screenshot.image_max_tokens > 0 => budget,
+            _ => 0,
+        };
         let params = ChatParams {
             model: b.model.clone(),
             temperature,
@@ -1519,12 +1526,13 @@ impl SaccadeApp {
             reasoning_off_value: b.reasoning_off_value.clone(),
             reasoning: b.reasoning,
             tools: tools_enabled,
+            image_max_tokens,
         };
         // The static part of the request (system prompt, tool schemas, params)
         // is serialized into a reusable template; a follow-up request only
         // swaps in the conversation and the fresh live timestamp.
         let key = format!(
-            "{}\u{1f}{}\u{1f}{:.4}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}",
+            "{}\u{1f}{}\u{1f}{:.4}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
             system_prompt,
             b.model,
             temperature,
@@ -1536,6 +1544,7 @@ impl SaccadeApp {
             tools_enabled,
             self.config.research.mode,
             self.config.tools.python_path.trim(),
+            image_max_tokens,
         );
         if !matches!(&self.template_cache, Some((k, _)) if *k == key) {
             self.template_cache = Some((
@@ -1551,6 +1560,7 @@ impl SaccadeApp {
             &system_prompt,
             tool_specs.as_deref(),
             self.config.history.max_tokens,
+            vision,
         );
         if dropped {
             logging::info(&format!(
@@ -1565,7 +1575,7 @@ impl SaccadeApp {
         // every path: chat, screenshot, tool follow-up, retry) is appended
         // after it, so FLM's prefix cache stays valid.
         let live_time = crate::chat::local_time_line();
-        let est = crate::chat::estimate_sections(&system_prompt, tool_specs.as_deref(), &trimmed, &live_time);
+        let est = crate::chat::estimate_sections(&system_prompt, tool_specs.as_deref(), &trimmed, &live_time, vision);
         logging::info(&format!("request sections: {}", est.log_line()));
         if let Some(specs) = tool_specs.as_deref() {
             let parts: Vec<String> = crate::chat::tool_breakdown(specs)
@@ -1580,7 +1590,7 @@ impl SaccadeApp {
         let think_val = if b.reasoning { b.reasoning_on_value.trim() } else { b.reasoning_off_value.trim() };
         let think_sent = !think_param.is_empty() && template.has_reasoning_field(think_param);
         logging::info(&format!(
-            "request sampling: fields=[{}] tools={} think_field={} configured_toggle={} reasoning_on={} response_format=absent top_p=absent top_k=absent min_p=absent penalties=absent history_cap={} context_tokens={} screenshot_max_edge={} screenshot_max_pixels={}",
+            "request sampling: fields=[{}] tools={} think_field={} configured_toggle={} reasoning_on={} response_format=absent top_p=absent top_k=absent min_p=absent penalties=absent history_cap={} context_tokens={} screenshot_max_edge={} screenshot_max_pixels={} vision={} image_max_tokens={}",
             template.body_fields_summary(),
             tool_specs.as_ref().map(|t| t.len()).unwrap_or(0),
             if think_sent {
@@ -1597,6 +1607,11 @@ impl SaccadeApp {
             },
             b.reasoning,
             self.config.history.max_tokens, b.context_tokens, self.config.screenshot.max_edge, self.config.screenshot.max_pixels,
+            match vision {
+                crate::chat::VisionModel::Qwen35 => "qwen35".to_string(),
+                crate::chat::VisionModel::Gemma4 { budget } => format!("gemma4(budget={budget})"),
+            },
+            if image_max_tokens > 0 { image_max_tokens.to_string() } else { "absent".to_string() },
         ));
         let body = match template.build_bytes(&trimmed, &live_time) {
             Ok(b) => b,
@@ -2253,12 +2268,27 @@ impl SaccadeApp {
                                         .suffix(" MP"),
                                 )
                                 .on_hover_text(
-                                    "Pixel-area cap (width × height). Default 16 MP matches FastFlowLM's Qwen3.5 vision limit; images are scaled down preserving aspect ratio to fit both caps.",
+                                    "Pixel-area cap (width × height). Default 4,096,000 px = 2560×1600 (2K); images are scaled down preserving aspect ratio to fit both caps.",
                                 )
                                 .changed()
                             {
                                 d.screenshot.max_pixels = (mp * 1_048_576.0).round() as u32;
                             }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Gemma 4 visual tokens");
+                            let label = |v: u32| match v {
+                                0 => "model default (280)".to_string(),
+                                v => format!("{v} tokens"),
+                            };
+                            egui::ComboBox::from_id_salt("gemma4_image_tokens")
+                                .selected_text(label(d.screenshot.image_max_tokens))
+                                .show_ui(ui, |ui| {
+                                    for v in [0u32, 70, 140, 280, 560, 1120] {
+                                        ui.selectable_value(&mut d.screenshot.image_max_tokens, v, label(v));
+                                    }
+                                });
+                            ui.label("sent as image-max-tokens to Gemma4 / Nemotron E4B");
                         });
                         ui.checkbox(&mut d.screenshot.include_window_metadata, "Include window name in attachment label");
                     });

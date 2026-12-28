@@ -26,6 +26,8 @@ pub struct ChatParams {
     pub reasoning: bool,
     /// Whether to advertise tools.
     pub tools: bool,
+    /// FLM `image-max-tokens` value (Gemma 4 family vision budget); 0 = omit.
+    pub image_max_tokens: u32,
 }
 
 /// Timing and KV-cache figures reported by FastFlowLM in the final usage
@@ -611,6 +613,7 @@ mod tests {
             reasoning_off_value: String::new(),
             reasoning: false,
             tools: false,
+            image_max_tokens: 0,
         }
     }
 

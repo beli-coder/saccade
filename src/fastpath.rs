@@ -33,6 +33,9 @@ impl RequestTemplate {
         base.insert("stream_options".into(), json!({"include_usage": true}));
         base.insert("temperature".into(), json!(params.temperature));
         base.insert("max_tokens".into(), json!(params.max_tokens));
+        if params.image_max_tokens > 0 {
+            base.insert("image-max-tokens".into(), json!(params.image_max_tokens));
+        }
         if !params.reasoning_param.trim().is_empty() {
             let val = if params.reasoning {
                 params.reasoning_on_value.trim()
@@ -379,6 +382,7 @@ mod tests {
             reasoning_off_value: off.into(),
             reasoning,
             tools: false,
+            image_max_tokens: 0,
         };
         let off = RequestTemplate::new(&params("think", "true", "false", false), "sys", None);
         assert!(off.has_reasoning_field("think"));
@@ -393,6 +397,26 @@ mod tests {
     }
 
     #[test]
+    fn gemma4_image_budget_is_sent_only_when_set() {
+        let mut params = ChatParams {
+            model: "nemotron3.5-bolt-dflash:e4b".into(),
+            temperature: 0.0,
+            max_tokens: 640,
+            reasoning_param: "think".into(),
+            reasoning_on_value: "true".into(),
+            reasoning_off_value: "false".into(),
+            reasoning: false,
+            tools: false,
+            image_max_tokens: 1120,
+        };
+        let t = RequestTemplate::new(&params, "sys", None);
+        assert!(t.body_fields_summary().contains("image-max-tokens=1120"));
+        params.image_max_tokens = 0;
+        let t = RequestTemplate::new(&params, "sys", None);
+        assert!(!t.body_fields_summary().contains("image-max-tokens"));
+    }
+
+    #[test]
     fn template_payload_matches_direct_builder() {
         let params = ChatParams {
             model: "m".into(),
@@ -403,6 +427,7 @@ mod tests {
             reasoning_off_value: String::new(),
             reasoning: true,
             tools: true,
+            image_max_tokens: 0,
         };
         let tools = fake_tools();
         let prompt = crate::chat::build_system_prompt("Base prompt.", true, SearchMode::Automatic);
@@ -455,6 +480,7 @@ mod tests {
             reasoning_off_value: String::new(),
             reasoning: false,
             tools: true,
+            image_max_tokens: 0,
         };
         let tools = fake_tools();
         let prompt = crate::chat::build_system_prompt("Base prompt.", true, SearchMode::Research);
@@ -704,6 +730,7 @@ mod tests {
             reasoning_off_value: String::new(),
             reasoning: false,
             tools: true,
+            image_max_tokens: 0,
         };
         let tools = fake_tools();
         let prompt = crate::chat::build_system_prompt("You are Saccade.", true, SearchMode::Automatic);

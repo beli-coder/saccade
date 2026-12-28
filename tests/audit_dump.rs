@@ -73,10 +73,10 @@ fn print_breakdown() {
         ).unwrap();
         let bytes = (att.data_b64.len() as f64 * 3.0 / 4.0) as usize;
         println!("-- image {w}x{h} -> sent {}x{} {} jpeg ~{} KB, b64 {} chars, Saccade est {} tok",
-            att.width, att.height, att.mime, bytes / 1024, att.data_b64.len(), chat::estimate_image_tokens(&att));
+            att.width, att.height, att.mime, bytes / 1024, att.data_b64.len(), chat::estimate_image_tokens(&att, chat::VisionModel::Qwen35));
     }
     let att = ImageAttachment { mime: "image/jpeg".into(), data_b64: "A".repeat(1000), width: 1600, height: 1000, label: Some("screenshot".into()) };
-    println!("-- sample image in history: est {} tok (Qwen3.5 32-px grid)", chat::estimate_image_tokens(&att));
+    println!("-- sample image in history: est {} tok (Qwen3.5 32-px grid), {} tok (Gemma4 / Nemotron E4B, budget 1120)", chat::estimate_image_tokens(&att, chat::VisionModel::Qwen35), chat::estimate_image_tokens(&att, chat::VisionModel::Gemma4 { budget: 1120 }));
 
     let ctx: u32 = cfg.backend.context_tokens;
     let max: u32 = cfg.backend.max_tokens;
@@ -85,7 +85,7 @@ fn print_breakdown() {
     println!("-- trim budget: context {ctx} - max_tokens {max} - reserved {reserved} -> history budget {budget}");
     let total_non_image = estimate_tokens_text(&sys) + estimate_tools_tokens(&specs) + estimate_tokens_text(user) + estimate_tokens_text(&time);
     println!("-- Saccade estimate WITHOUT image, no history, Offline+tools: {total_non_image} tok");
-    println!("-- Saccade estimate WITH one image (+{} tok): {}", chat::estimate_image_tokens(&att), total_non_image + chat::estimate_image_tokens(&att));
+    println!("-- Saccade estimate WITH one image (+{} tok): {}", chat::estimate_image_tokens(&att, chat::VisionModel::Qwen35), total_non_image + chat::estimate_image_tokens(&att, chat::VisionModel::Qwen35));
     println!("-- Saccade estimate WITHOUT image, Automatic+tools (research specs): {} tok",
         total_non_image + estimate_tools_tokens(&rs));
 }

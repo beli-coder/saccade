@@ -269,11 +269,34 @@ pub fn inject_live_time(api_messages: &mut [Value], line: &str) {
     }
 }
 
+/// Vision geometry of the active FLM model, used for image-token estimates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionModel {
+    /// Qwen3.5: sides round to a multiple of 32 px, one soft token per 32×32 block.
+    Qwen35,
+    /// Gemma 4 vision tower (Gemma4 / Nemotron Bolt E4B): patch 16, pooling 3
+    /// (48 px soft-token grid), at most `budget` soft tokens per image.
+    Gemma4 { budget: u32 },
+}
+
+impl VisionModel {
+    /// Pick the estimator from the model id. Nemotron Bolt E4B's vision tower
+    /// is Gemma 4 E4B's, so its ids share the Gemma 4 geometry.
+    pub fn for_model(model: &str, gemma4_budget: u32) -> Self {
+        let m = model.to_ascii_lowercase();
+        if m.contains("gemma4") || m.contains("nemotron") {
+            VisionModel::Gemma4 { budget: gemma4_budget.max(1) }
+        } else {
+            VisionModel::Qwen35
+        }
+    }
+}
+
 /// Qwen3.5 vision token estimate: FLM rounds each side to a multiple of 32 px
 /// (patch 16 × merge 2; `nearbyint`, ties to even), and one 32×32 block becomes
 /// one soft token. 1280×720 -> 880 soft tokens + 2 image markers = 882, matching
 /// FLM's docs. 1024×640 -> 642, 2560×1600 -> 4002, 4096×4096 -> 16,386.
-pub fn estimate_image_tokens(image: &ImageAttachment) -> u32 {
+fn estimate_qwen35_image_tokens(image: &ImageAttachment) -> u32 {
     fn round32(v: u32) -> u32 {
         let blocks = (v.max(1) as f32 / 32.0).round_ties_even();
         ((blocks * 32.0) as u32).max(32)
@@ -284,13 +307,53 @@ pub fn estimate_image_tokens(image: &ImageAttachment) -> u32 {
     soft + 2
 }
 
-pub fn estimate_message_tokens(msg: &ChatMessage) -> u32 {
+/// Gemma 4 vision token estimate, mirroring FLM's
+/// `aspect_ratio_preserving_resize`: patch 16, pooling kernel 3, so each soft
+/// token covers a 48×48 px block; the image is scaled to at most
+/// `budget * 3 * 3` patches and each side is floored to a multiple of 48 px.
+/// One `boi` token precedes the soft tokens, so +1 marker. A 2560×1440
+/// screenshot at budget 1120 -> 2112×1200 = 1100 soft tokens (+1 = 1101).
+fn estimate_gemma4_image_tokens(image: &ImageAttachment, budget: u32) -> u32 {
+    const PATCH: f64 = 16.0;
+    const POOL: f64 = 3.0;
+    const SIDE: f64 = PATCH * POOL;
+    let w = image.width.max(1) as f64;
+    let h = image.height.max(1) as f64;
+    let max_patches = budget.max(1) as f64 * POOL * POOL;
+    let target_px = max_patches * PATCH * PATCH;
+    let factor = (target_px / (w * h)).sqrt();
+    let mut tw = (factor * w / SIDE).floor() * SIDE;
+    let mut th = (factor * h / SIDE).floor() * SIDE;
+    if th == 0.0 && tw == 0.0 {
+        tw = SIDE;
+        th = SIDE;
+    } else if th == 0.0 {
+        th = SIDE;
+        tw = tw.max(SIDE).min((max_patches / (POOL * POOL)).floor() * SIDE);
+    } else if tw == 0.0 {
+        tw = SIDE;
+        th = th.max(SIDE).min((max_patches / (POOL * POOL)).floor() * SIDE);
+    }
+    let patches = (th / PATCH) * (tw / PATCH);
+    let soft = (patches / (POOL * POOL)).floor().max(1.0) as u32;
+    soft + 1
+}
+
+/// Token estimate for one image under the active model's vision geometry.
+pub fn estimate_image_tokens(image: &ImageAttachment, vision: VisionModel) -> u32 {
+    match vision {
+        VisionModel::Qwen35 => estimate_qwen35_image_tokens(image),
+        VisionModel::Gemma4 { budget } => estimate_gemma4_image_tokens(image, budget),
+    }
+}
+
+pub fn estimate_message_tokens(msg: &ChatMessage, vision: VisionModel) -> u32 {
     let mut t = 4 + estimate_tokens_text(&msg.content);
     if let Some(r) = &msg.reasoning {
         t += estimate_tokens_text(r);
     }
     for img in &msg.images {
-        t += estimate_image_tokens(img);
+        t += estimate_image_tokens(img, vision);
     }
     for tc in &msg.tool_calls {
         t += 8 + estimate_tokens_text(&tc.function.name) + estimate_tokens_text(&tc.function.arguments);
@@ -298,16 +361,16 @@ pub fn estimate_message_tokens(msg: &ChatMessage) -> u32 {
     t
 }
 
-pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
-    messages.iter().map(estimate_message_tokens).sum()
+pub fn estimate_messages_tokens(messages: &[ChatMessage], vision: VisionModel) -> u32 {
+    messages.iter().map(|m| estimate_message_tokens(m, vision)).sum()
 }
 
 /// Drop the oldest messages until the prompt fits `budget` tokens. The newest
 /// exchange is always kept. Removes whole turns (up to the next user message) so
 /// that an assistant tool call is never orphaned; a single remaining turn is
 /// never split, even if it alone exceeds the budget.
-pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32) {
-    let mut total = estimate_messages_tokens(messages);
+pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32, vision: VisionModel) {
+    let mut total = estimate_messages_tokens(messages, vision);
     while total > budget {
         // Find where the next user message starts; drop everything before it.
         // When no later user message exists, everything left belongs to the
@@ -317,7 +380,7 @@ pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32) {
             Some(rel) => {
                 let idx = rel + 1;
                 let removed = messages.drain(..idx).collect::<Vec<_>>();
-                total -= estimate_messages_tokens(&removed);
+                total -= estimate_messages_tokens(&removed, vision);
             }
             None => {
                 break;
@@ -441,6 +504,7 @@ pub fn estimate_sections(
     tools: Option<&[Value]>,
     messages: &[ChatMessage],
     time_line: &str,
+    vision: VisionModel,
 ) -> SectionEstimate {
     let mut e = SectionEstimate::default();
     e.system_chars = system_prompt.chars().count();
@@ -467,7 +531,7 @@ pub fn estimate_sections(
                 }
                 for img in &m.images {
                     e.images += 1;
-                    e.image_tokens += estimate_image_tokens(img);
+                    e.image_tokens += estimate_image_tokens(img, vision);
                     e.images_desc.push_str(&format!("{}x{} {} b64chars={}; ", img.width, img.height, img.mime, img.data_b64.len()));
                 }
             }
@@ -484,7 +548,7 @@ pub fn estimate_sections(
                 e.tool_tokens += estimate_tokens_text(&m.content) + 4;
                 for img in &m.images {
                     e.images += 1;
-                    e.image_tokens += estimate_image_tokens(img);
+                    e.image_tokens += estimate_image_tokens(img, vision);
                     e.images_desc.push_str(&format!("{}x{} {} b64chars={}; ", img.width, img.height, img.mime, img.data_b64.len()));
                 }
             }
@@ -533,6 +597,7 @@ pub fn trim_for_request(
     system_prompt: &str,
     tools: Option<&[Value]>,
     history_cap_tokens: u32,
+    vision: VisionModel,
 ) -> (Vec<ChatMessage>, bool) {
     let reserved = estimate_tokens_text(system_prompt)
         + tools.map(estimate_tools_tokens).unwrap_or(0)
@@ -549,13 +614,13 @@ pub fn trim_for_request(
     // `history_cap_tokens` limits prior conversation only: the current turn's
     // text/image/tool messages still count against the real context budget.
     let last_user = out.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
-    let current_tokens = estimate_messages_tokens(&out[last_user..]);
+    let current_tokens = estimate_messages_tokens(&out[last_user..], vision);
     let budget = if history_cap_tokens > 0 {
         context_budget.min(current_tokens.saturating_add(history_cap_tokens))
     } else {
         context_budget
     };
-    trim_to_budget(&mut out, budget);
+    trim_to_budget(&mut out, budget, vision);
     // A single huge tool result can still exceed what is left of the budget:
     // cap each tool message at a few characters per remaining token.
     let cap_chars = (budget as usize).saturating_mul(3).clamp(600, 12_000);
@@ -671,10 +736,31 @@ mod tests {
     #[test]
     fn image_token_estimate_matches_qwen35_grid() {
         let img = |w, h| ImageAttachment { mime: "image/jpeg".into(), data_b64: String::new(), width: w, height: h, label: None };
-        assert_eq!(estimate_image_tokens(&img(1280, 720)), 882);
-        assert_eq!(estimate_image_tokens(&img(1024, 640)), 642);
-        assert_eq!(estimate_image_tokens(&img(2560, 1600)), 4002);
-        assert_eq!(estimate_image_tokens(&img(4096, 4096)), 16_386);
+        let q = VisionModel::Qwen35;
+        assert_eq!(estimate_image_tokens(&img(1280, 720), q), 882);
+        assert_eq!(estimate_image_tokens(&img(1024, 640), q), 642);
+        assert_eq!(estimate_image_tokens(&img(2560, 1600), q), 4002);
+        assert_eq!(estimate_image_tokens(&img(4096, 4096), q), 16_386);
+    }
+
+    #[test]
+    fn gemma4_image_token_estimate_matches_vision_geometry() {
+        let img = |w, h| ImageAttachment { mime: "image/jpeg".into(), data_b64: String::new(), width: w, height: h, label: None };
+        let g = |budget| VisionModel::Gemma4 { budget };
+        // Budget 1120 is the largest FLM allows: a 2K capture becomes ~2112x1200.
+        assert_eq!(estimate_image_tokens(&img(2560, 1440), g(1120)), 1101);
+        assert_eq!(estimate_image_tokens(&img(2560, 1600), g(1120)), 1093);
+        assert_eq!(estimate_image_tokens(&img(3840, 2160), g(1120)), 1101);
+        // Model default budget 280 caps any large screenshot at ~1008x624.
+        assert_eq!(estimate_image_tokens(&img(1024, 640), g(280)), 274);
+        assert_eq!(estimate_image_tokens(&img(1280, 720), g(280)), 265);
+        assert_eq!(estimate_image_tokens(&img(2560, 1600), g(280)), 274);
+        assert_eq!(estimate_image_tokens(&img(2560, 1440), g(560)), 528);
+        // Model-id dispatch: Nemotron Bolt E4B uses Gemma 4's vision tower.
+        assert_eq!(VisionModel::for_model("nemotron-3.5-bolt-e4b-dflash", 1120), g(1120));
+        assert_eq!(VisionModel::for_model("nemotron3.5-bolt-dflash:e4b", 1120), g(1120));
+        assert_eq!(VisionModel::for_model("gemma4-it:e4b", 1120), g(1120));
+        assert_eq!(VisionModel::for_model("qwen3.5-dflash2:9b", 1120), VisionModel::Qwen35);
     }
 
     #[test]
@@ -720,7 +806,7 @@ mod tests {
         assert!(estimate_tokens_text("hello world") > 0);
         assert_eq!(estimate_tokens_text(""), 0);
         let m = ChatMessage::user("hello");
-        assert!(estimate_message_tokens(&m) >= 4);
+        assert!(estimate_message_tokens(&m, VisionModel::Qwen35) >= 4);
     }
 
     #[test]
@@ -732,8 +818,8 @@ mod tests {
             ChatMessage::assistant("ok"),
         ];
         let before = msgs.len();
-        let total = estimate_messages_tokens(&msgs);
-        trim_to_budget(&mut msgs, total / 2);
+        let total = estimate_messages_tokens(&msgs, VisionModel::Qwen35);
+        trim_to_budget(&mut msgs, total / 2, VisionModel::Qwen35);
         assert!(msgs.len() < before);
         assert_eq!(msgs[0].content, "second");
         assert_eq!(msgs.len(), 2);
@@ -742,7 +828,7 @@ mod tests {
     #[test]
     fn trim_keeps_last_message_even_when_over_budget() {
         let mut msgs = vec![ChatMessage::user(&"x".repeat(10_000))];
-        trim_to_budget(&mut msgs, 10);
+        trim_to_budget(&mut msgs, 10, VisionModel::Qwen35);
         assert_eq!(msgs.len(), 1);
     }
 
@@ -820,7 +906,7 @@ mod tests {
             function: FunctionCall { name: "calculator".into(), arguments: "{}".into() },
         });
         let mut msgs = vec![ChatMessage::user("big turn"), a.clone(), ChatMessage::tool("c1", "42")];
-        trim_to_budget(&mut msgs, 1);
+        trim_to_budget(&mut msgs, 1, VisionModel::Qwen35);
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].role, Role::User);
         assert_eq!(msgs[1].tool_calls.len(), 1);
@@ -836,7 +922,7 @@ mod tests {
         }
         // 1608 tokens of history; with a 640-token answer budget and the safety
         // reserve, a 2000-token window cannot hold all 12 exchanges.
-        let (out, trimmed) = trim_for_request(&msgs, 2000, 640, "system prompt", None, 0);
+        let (out, trimmed) = trim_for_request(&msgs, 2000, 640, "system prompt", None, 0, VisionModel::Qwen35);
         assert!(trimmed);
         assert!(out.len() < msgs.len());
         // The newest exchange is always present.
@@ -852,7 +938,7 @@ mod tests {
             ChatMessage::user("read it"),
             ChatMessage::tool("c1", "x".repeat(50_000)),
         ];
-        let (out, _) = trim_for_request(&msgs, 2048, 256, "sys", None, 0);
+        let (out, _) = trim_for_request(&msgs, 2048, 256, "sys", None, 0, VisionModel::Qwen35);
         let tool = out.iter().find(|m| m.role == Role::Tool).unwrap();
         assert!(tool.content.chars().count() <= 12_000);
         assert!(tool.content.ends_with("[tool output truncated to fit the context window]"));
@@ -872,7 +958,7 @@ mod tests {
             ChatMessage::assistant("I see it."),
             ChatMessage::user("now this").with_images(vec![img("new.png")]),
         ];
-        let (out, _) = trim_for_request(&msgs, 8192, 640, "sys", None, 1024);
+        let (out, _) = trim_for_request(&msgs, 8192, 640, "sys", None, 1024, VisionModel::Qwen35);
         assert!(out[0].images.is_empty(), "stale image must be dropped from the API copy");
         assert!(out[0].content.contains("[earlier image omitted]"));
         assert_eq!(out[2].images.len(), 1, "current-turn image stays");
@@ -888,15 +974,15 @@ mod tests {
             msgs.push(ChatMessage::user(format!("question {i} {}", "detail ".repeat(20))));
             msgs.push(ChatMessage::assistant(format!("answer {i} {}", "more ".repeat(20))));
         }
-        let (unbounded, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 0);
-        let (capped, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 300);
+        let (unbounded, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 0, VisionModel::Qwen35);
+        let (capped, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 300, VisionModel::Qwen35);
         assert!(unbounded.len() > capped.len());
         assert_eq!(capped.last().unwrap().content, msgs.last().unwrap().content);
         // Prior conversation (everything before the newest user message) is
         // capped at 300; the newest exchange itself is kept whole.
         let last_user = capped.iter().rposition(|m| m.role == Role::User).unwrap();
         let prior = capped[..last_user].to_vec();
-        assert!(estimate_messages_tokens(&prior) <= 300);
+        assert!(estimate_messages_tokens(&prior, VisionModel::Qwen35) <= 300);
     }
 
     #[test]
@@ -915,7 +1001,7 @@ mod tests {
         ];
         // 2560x1600 is ~4002 image tokens; with context 32768 the 1024-token
         // history cap must still leave room for the earlier exchange.
-        let (out, _) = trim_for_request(&msgs, 32768, 640, "sys", None, 1024);
+        let (out, _) = trim_for_request(&msgs, 32768, 640, "sys", None, 1024, VisionModel::Qwen35);
         assert_eq!(out.len(), 3, "earlier exchange stays under the history cap");
         assert_eq!(out[2].images.len(), 1);
     }
@@ -935,7 +1021,7 @@ mod tests {
     fn section_estimate_counts_live_time_in_user_only() {
         let msgs = vec![ChatMessage::user("hello")];
         let time_line = "Current date/time: 2026-12-28 03:00 (Monday, UTC+00:00)";
-        let e = estimate_sections("sys prompt", None, &msgs, time_line);
+        let e = estimate_sections("sys prompt", None, &msgs, time_line, VisionModel::Qwen35);
         assert_eq!(e.live_time_chars, time_line.chars().count());
         assert!(e.user_tokens > estimate_tokens_text("hello"));
         assert_eq!(e.history_tokens, 0);
