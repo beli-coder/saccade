@@ -1086,8 +1086,8 @@ mod tests {
         assert_eq!(rep.result.initial_effort.as_deref(), Some("high"));
         let seen = handle.join().unwrap();
         assert_eq!(seen.len(), 2, "one probe plus one gate POST");
-        assert!(seen[0].starts_with("GET /v1/decision/models"));
-        assert!(seen[1].starts_with("POST /v1/decision "));
+        assert!(seen[0].starts_with("GET /v1/systemone/models"));
+        assert!(seen[1].starts_with("POST /v1/systemone "));
         // The single gate POST carries the configured model and state only.
         assert!(seen[1].contains("mock-decision"));
         assert!(!seen[1].contains("chat/completions"));

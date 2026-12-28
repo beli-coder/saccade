@@ -467,6 +467,9 @@ impl Config {
             }
         }
         let p = &self.backends.primary;
+        if let Some(w) = env_var_name_warning(p.api_key_env.as_deref().unwrap_or("")) {
+            errs.push(format!("backends.primary.api_key_env: {w}"));
+        }
         if !is_http_url(&p.base_url) {
             errs.push("backends.primary.base_url must be an http(s) URL".into());
         }
@@ -530,6 +533,9 @@ impl Config {
             errs.push("research.min_interval_ms must be between 250 and 5000".into());
         }
         let esc = &self.backends.escalation;
+        if let Some(w) = env_var_name_warning(esc.api_key_env.as_deref().unwrap_or("")) {
+            errs.push(format!("backends.escalation.api_key_env: {w}"));
+        }
         if esc.enabled {
             if !is_http_url(&esc.base_url) {
                 errs.push("backends.escalation.base_url must be an http(s) URL".into());
@@ -603,6 +609,9 @@ impl Config {
             errs.push("routing.breaker.probe_timeout_ms must be between 10 and 600000".into());
         }
         let d = &r.decision;
+        if let Some(w) = env_var_name_warning(d.api_key_env.as_deref().unwrap_or("")) {
+            errs.push(format!("routing.decision.api_key_env: {w}"));
+        }
         if d.enabled {
             if !is_http_url(&d.base_url) {
                 errs.push("routing.decision.base_url must be an http(s) URL".into());
@@ -723,6 +732,10 @@ pub struct EscalationConfig {
     pub models_path: String,
     pub model: String,
     pub api_key_env: Option<String>,
+    /// Optional bearer token stored encrypted via DPAPI in `secrets.dat`, never
+    /// in config.toml. Env var (`api_key_env`) wins when both are set.
+    #[serde(skip)]
+    pub api_key: Option<String>,
     pub supports_images: bool,
     /// Optional request field used to inject the reasoning-effort level. When
     /// null (or `reasoning_effort_levels` is empty), no effort is injected and
@@ -771,6 +784,7 @@ impl Default for EscalationConfig {
             models_path: "/models".into(),
             model: String::new(),
             api_key_env: None,
+            api_key: None,
             supports_images: true,
             reasoning_effort_param: Some("reasoning_effort".into()),
             reasoning_effort_levels: vec!["low".into(), "medium".into(), "high".into()],
@@ -1112,6 +1126,29 @@ pub fn is_http_url(url: &str) -> bool {
         host_port
     };
     !host.is_empty()
+}
+
+/// Quick sanity warning for the env-var boxes: a real environment variable name
+/// is short and made of letters, digits and underscores. Anything with `-`,
+/// whitespace, or a token-like length is almost certainly a pasted secret that
+/// must not be written to config.toml.
+pub fn env_var_name_warning(name: &str) -> Option<&'static str> {
+    let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
+    let valid_chars = n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let starts_ok = n
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphabetic() || c == '_')
+        .unwrap_or(false);
+    if !valid_chars || !starts_ok || n.len() > 64 {
+        return Some(
+            "this looks like a secret token, not an environment variable name (use letters, digits and underscores only; paste the token in the encrypted API key field instead)",
+        );
+    }
+    None
 }
 
 /// True when a base URL refers to the loopback interface.
@@ -1520,6 +1557,43 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(Config::default().validate().is_empty());
+    }
+
+    #[test]
+    fn env_var_names_are_checked_for_accidental_token_pastes() {
+        assert!(env_var_name_warning("").is_none());
+        assert!(env_var_name_warning("MY_BACKEND_KEY").is_none());
+        assert!(env_var_name_warning("ron_key").is_none());
+        for bad in ["sk-proj-abc", "Bearer xyz", "my key", "123KEY", &"x".repeat(65)] {
+            let w = env_var_name_warning(bad).expect("must warn");
+            assert!(w.contains("secret token"), "{bad}: {w}");
+        }
+        let mut c = Config::default();
+        c.backends.primary.api_key_env = Some("sk-pasted-token".into());
+        assert!(c.validate().iter().any(|e| e.contains("backends.primary.api_key_env")));
+        c.backends.primary.api_key_env = Some("MY_BACKEND_KEY".into());
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+    }
+
+    #[test]
+    fn both_role_keys_are_skipped_and_primary_thinking_pair_round_trips() {
+        let mut c = Config::default();
+        c.backends.primary.thinking_param = Some("think".into());
+        c.backends.primary.thinking_override = Some(false);
+        c.backends.primary.max_tokens = 512;
+        c.backends.escalation.max_tokens = 4096;
+        c.backends.primary.api_key = Some("primary-secret".into());
+        c.backends.escalation.api_key = Some("escalation-secret".into());
+        let text = toml::to_string(&c).unwrap();
+        assert!(!text.contains("primary-secret"));
+        assert!(!text.contains("escalation-secret"));
+        assert!(!text.contains("api_key ="));
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.backends.primary.thinking_param.as_deref(), Some("think"));
+        assert_eq!(back.backends.primary.thinking_override, Some(false));
+        assert_eq!(back.backends.primary.max_tokens, 512);
+        assert_eq!(back.backends.escalation.max_tokens, 4096);
+        assert_eq!(back.backends.escalation.api_key, None, "stored secret is never deserialized from config.toml");
     }
 
     #[test]

@@ -188,17 +188,26 @@ pub fn host_of(base_url: &str) -> String {
     rest.split('/').next().unwrap_or("").to_string()
 }
 
-/// Bearer token for the escalation endpoint, read from the configured
-/// environment variable at request time. Unset or empty means no header.
-pub fn resolve_api_key(cfg: &EscalationConfig) -> Option<String> {
-    let name = cfg.api_key_env.as_deref().unwrap_or("").trim();
-    if name.is_empty() {
-        return None;
-    }
+/// Bearer token from a named environment variable (unset/empty -> None).
+pub fn resolve_env_api_key(name: Option<&str>) -> Option<String> {
+    let name = name.map(str::trim).filter(|s| !s.is_empty())?;
     std::env::var(name)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Bearer token for the escalation endpoint. Same precedence as Primary: the
+/// configured environment variable wins when set; otherwise the DPAPI-stored
+/// secret (`cfg.api_key`) is used. Neither is ever written to config.toml/logs.
+pub fn resolve_api_key(cfg: &EscalationConfig) -> Option<String> {
+    resolve_env_api_key(cfg.api_key_env.as_deref()).or_else(|| {
+        cfg.api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// Today's date as `YYYY-MM-DD`, captured once per session for the pinned

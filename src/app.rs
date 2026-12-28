@@ -19,6 +19,7 @@ use crate::chat::{ChatMessage, Conversation, ImageAttachment, Role, ToolCall, Vi
 use crate::config::{self, Config, ScreenshotFormat, ThemeMode};
 use crate::escalation::{self, EscErrorKind, EscEvent, EscalationClient, EscalationIntercept, FallbackChoice};
 use crate::decision::{self, GateAction, GateReport, ProbeCache, ToolTier};
+use crate::endpoint_test::{self, EndpointRole, EndpointTestReport};
 use crate::remote_health::{self, BreakerUiState, DispatchPermit, EscalationBreaker, ProbeStop};
 use crate::perf::{TurnPath, TurnTiming};
 use crate::tool_tiers::{self, ToolTiers};
@@ -36,12 +37,52 @@ use crate::{flm, update};
 
 /// Key under which the optional local-endpoint bearer token is stored.
 pub const API_KEY_SECRET: &str = "backend_api_key";
+/// Key under which the optional escalation bearer token is stored.
+pub const ESCALATION_API_KEY_SECRET: &str = "escalation_api_key";
 const INPUT_ID: &str = "saccade-input";
 const MAX_TOOL_ROUNDS: usize = 4;
 const MAX_ATTACHMENTS: usize = 4;
 /// Sent automatically by the "solve this problem" hotkey together with the
 /// captured screenshot.
 const SOLVE_PROMPT: &str = "Solve this problem. Show the steps clearly, then state the final answer. If part of the problem is unreadable, say what you read instead of guessing.";
+
+/// Per-role "Test endpoint" button state in Settings.
+enum EndpointTestState {
+    Running,
+    Done(EndpointTestReport),
+}
+
+#[derive(Default)]
+struct EndpointTestStates {
+    primary: Option<EndpointTestState>,
+    escalation: Option<EndpointTestState>,
+    decision: Option<EndpointTestState>,
+}
+
+impl EndpointTestStates {
+    fn slot(&self, role: EndpointRole) -> &Option<EndpointTestState> {
+        match role {
+            EndpointRole::Primary => &self.primary,
+            EndpointRole::Escalation => &self.escalation,
+            EndpointRole::Decision => &self.decision,
+        }
+    }
+    fn set(&mut self, role: EndpointRole, state: Option<EndpointTestState>) {
+        match role {
+            EndpointRole::Primary => self.primary = state,
+            EndpointRole::Escalation => self.escalation = state,
+            EndpointRole::Decision => self.decision = state,
+        }
+    }
+}
+
+fn endpoint_test_text(state: &Option<EndpointTestState>) -> Option<String> {
+    match state {
+        None => None,
+        Some(EndpointTestState::Running) => Some("Testing endpoint…".to_string()),
+        Some(EndpointTestState::Done(rep)) => Some(endpoint_test::summary_lines(rep).join("\n")),
+    }
+}
 
 enum UiEvent {
     Platform(PlatformEvent),
@@ -74,6 +115,11 @@ enum UiEvent {
         generation: u64,
         report: GateReport,
         cache: ProbeCache,
+    },
+    /// Settings "Test endpoint" result (runs off the UI thread).
+    EndpointTest {
+        role: EndpointRole,
+        report: EndpointTestReport,
     },
 }
 
@@ -529,6 +575,8 @@ struct SaccadeApp {
     show_settings: bool,
     settings_draft: Option<Config>,
     api_key_draft: String,
+    escalation_api_key_draft: String,
+    endpoint_tests: EndpointTestStates,
     show_history: bool,
     md_cache: CommonMarkCache,
     /// Source id → URL, collected from research tool outputs ([S1] … https://…).
@@ -706,8 +754,10 @@ impl SaccadeApp {
             store.purge_expired();
         }
         let api_key = secrets::get(API_KEY_SECRET);
+        let escalation_api_key = secrets::get(ESCALATION_API_KEY_SECRET);
         let mut cfg = config;
         cfg.backends.primary.api_key = api_key.clone();
+        cfg.backends.escalation.api_key = escalation_api_key.clone();
         apply_theme(ctx, cfg.ui.theme);
 
         let mut status = None;
@@ -757,6 +807,8 @@ impl SaccadeApp {
             show_settings: false,
             settings_draft: None,
             api_key_draft: api_key.unwrap_or_default(),
+            escalation_api_key_draft: escalation_api_key.unwrap_or_default(),
+            endpoint_tests: EndpointTestStates::default(),
             show_history: false,
             md_cache: CommonMarkCache::default(),
             sources: HashMap::new(),
@@ -1221,6 +1273,10 @@ impl SaccadeApp {
                 }
                 UiEvent::UpdateReady { version, file } => {
                     self.apply_update(version, file);
+                }
+                UiEvent::EndpointTest { role, report } => {
+                    self.endpoint_tests
+                        .set(role, Some(EndpointTestState::Done(report)));
                 }
                 UiEvent::UpdateStatus(text) | UiEvent::Notice(text) => {
                     self.status = Some(text);
@@ -3093,7 +3149,39 @@ impl SaccadeApp {
     fn open_settings(&mut self) {
         self.settings_draft = Some(self.config.clone());
         self.api_key_draft = secrets::get(API_KEY_SECRET).unwrap_or_default();
+        self.escalation_api_key_draft =
+            secrets::get(ESCALATION_API_KEY_SECRET).unwrap_or_default();
+        self.endpoint_tests = EndpointTestStates::default();
         self.show_settings = true;
+    }
+
+    /// Run a Settings "Test endpoint" probe with the unsaved draft values in the
+    /// background; the result arrives as `UiEvent::EndpointTest`.
+    fn start_endpoint_test(&mut self, role: EndpointRole, ctx: &egui::Context) {
+        let Some(draft) = self.settings_draft.clone() else {
+            return;
+        };
+        let nonempty = |s: &str| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        let mut pcfg = draft.backends.primary.clone();
+        pcfg.api_key = nonempty(&self.api_key_draft);
+        let mut ecfg = draft.backends.escalation.clone();
+        ecfg.api_key = nonempty(&self.escalation_api_key_draft);
+        let dcfg = draft.routing.decision.clone();
+        self.endpoint_tests.set(role, Some(EndpointTestState::Running));
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        self.rt.spawn(async move {
+            let report = match role {
+                EndpointRole::Primary => endpoint_test::test_primary(&pcfg).await,
+                EndpointRole::Escalation => endpoint_test::test_escalation(&ecfg).await,
+                EndpointRole::Decision => endpoint_test::test_decision(&dcfg).await,
+            };
+            let _ = tx.send(UiEvent::EndpointTest { role, report });
+            ctx2.request_repaint();
+        });
     }
 
     fn apply_settings(&mut self, ctx: &egui::Context) {
@@ -3111,14 +3199,24 @@ impl SaccadeApp {
             self.settings_draft = Some(draft);
             return;
         }
-        // API key: in DPAPI-protected secrets.dat, never in config.toml.
+        // API keys: in DPAPI-protected secrets.dat, never in config.toml. Both
+        // roles follow the same precedence: a named env var wins, else the
+        // stored secret is used.
         let key = self.api_key_draft.trim().to_string();
+        let esc_key = self.escalation_api_key_draft.trim().to_string();
         let secret_result = secrets::set(
             API_KEY_SECRET,
             if key.is_empty() { None } else { Some(key.as_str()) },
-        );
+        )
+        .and_then(|()| {
+            secrets::set(
+                ESCALATION_API_KEY_SECRET,
+                if esc_key.is_empty() { None } else { Some(esc_key.as_str()) },
+            )
+        });
         let mut new_cfg = draft.clone();
         new_cfg.backends.primary.api_key = if key.is_empty() { None } else { Some(key) };
+        new_cfg.backends.escalation.api_key = if esc_key.is_empty() { None } else { Some(esc_key) };
         match new_cfg.save(&self.config_path) {
             Ok(()) => {
                 apply_theme(ctx, new_cfg.ui.theme);
@@ -3192,6 +3290,10 @@ impl SaccadeApp {
         let mut check_updates_now = false;
         let mut start_flm_clicked = false;
         let mut restart_flm_clicked = false;
+        let mut test_click: Option<EndpointRole> = None;
+        let primary_test_text = endpoint_test_text(&self.endpoint_tests.primary);
+        let escalation_test_text = endpoint_test_text(&self.endpoint_tests.escalation);
+        let decision_test_text = endpoint_test_text(&self.endpoint_tests.decision);
         let backend_busy = self.backend_busy;
         let draft = self.settings_draft.as_mut();
         egui::Window::new("Settings")
@@ -3222,9 +3324,21 @@ impl SaccadeApp {
                                     ui.label("Models path");
                                     ui.text_edit_singleline(&mut d.backends.primary.models_path);
                                 });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Test endpoint").clicked() {
+                                        test_click = Some(EndpointRole::Primary);
+                                    }
+                                    if let Some(t) = &primary_test_text {
+                                        ui.label(RichText::new(t).small().weak());
+                                    }
+                                });
                                 ui.label("Environment variable holding the bearer token (empty = none; the value itself is never stored here)");
                                 opt_text(ui, &mut d.backends.primary.api_key_env, "e.g. MY_BACKEND_KEY");
-                                ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml)");
+                                if let Some(w) = config::env_var_name_warning(d.backends.primary.api_key_env.as_deref().unwrap_or("")) {
+                                    let wc = ui.visuals().warn_fg_color;
+                                    ui.label(RichText::new(w).small().color(wc));
+                                }
+                                ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml; the environment variable name above wins if both are set)");
                                 ui.add(egui::TextEdit::singleline(&mut self.api_key_draft).password(true));
                                 ui.horizontal(|ui| {
                                     ui.label("Thinking parameter (empty = send none)");
@@ -3279,6 +3393,14 @@ impl SaccadeApp {
                                 ui.checkbox(&mut d.backends.escalation.enabled, "Enable the escalation backend");
                                 ui.label(RichText::new("The primary backend stays the default; the gate or the primary's escalate tool can hand a turn over. It is never required online at startup.").small().weak());
                                 ui.horizontal(|ui| {
+                                    if ui.button("Test endpoint").clicked() {
+                                        test_click = Some(EndpointRole::Escalation);
+                                    }
+                                    if let Some(t) = &escalation_test_text {
+                                        ui.label(RichText::new(t).small().weak());
+                                    }
+                                });
+                                ui.horizontal(|ui| {
                                     ui.label("Display label");
                                     opt_text(ui, &mut d.backends.escalation.display_name, "optional; falls back to model id");
                                     ui.label("Model");
@@ -3292,8 +3414,14 @@ impl SaccadeApp {
                                     ui.label("Models path");
                                     ui.text_edit_singleline(&mut d.backends.escalation.models_path);
                                 });
-                                ui.label("Environment variable holding the bearer token (empty = no Authorization header)");
+                                ui.label("Environment variable holding the bearer token (empty = no Authorization header unless an encrypted key is set below)");
                                 opt_text(ui, &mut d.backends.escalation.api_key_env, "environment variable name");
+                                if let Some(w) = config::env_var_name_warning(d.backends.escalation.api_key_env.as_deref().unwrap_or("")) {
+                                    let wc = ui.visuals().warn_fg_color;
+                                    ui.label(RichText::new(w).small().color(wc));
+                                }
+                                ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml; the environment variable name above wins if both are set)");
+                                ui.add(egui::TextEdit::singleline(&mut self.escalation_api_key_draft).password(true));
                                 ui.horizontal(|ui| {
                                     ui.label("Reasoning effort parameter (empty = omit)");
                                     opt_text(ui, &mut d.backends.escalation.reasoning_effort_param, "field name");
@@ -3395,8 +3523,20 @@ impl SaccadeApp {
                                     ui.label("Models endpoint");
                                     ui.text_edit_singleline(&mut dec.models_endpoint);
                                 });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Test endpoint").clicked() {
+                                        test_click = Some(EndpointRole::Decision);
+                                    }
+                                    if let Some(t) = &decision_test_text {
+                                        ui.label(RichText::new(t).small().weak());
+                                    }
+                                });
                                 ui.label("Environment variable holding the bearer token (empty = none)");
                                 opt_text(ui, &mut dec.api_key_env, "environment variable name");
+                                if let Some(w) = config::env_var_name_warning(dec.api_key_env.as_deref().unwrap_or("")) {
+                                    let wc = ui.visuals().warn_fg_color;
+                                    ui.label(RichText::new(w).small().color(wc));
+                                }
                                 ui.horizontal(|ui| {
                                     ui.label("Escalate threshold");
                                     ui.add(egui::DragValue::new(&mut dec.escalate_threshold).speed(0.01).range(0.10..=0.95));
@@ -3705,6 +3845,9 @@ impl SaccadeApp {
                 .map(|d| d.backends.primary.clone())
                 .unwrap_or_else(|| self.config.backends.primary.clone());
             self.manual_flm_action(backend, restart_flm_clicked, ctx);
+        }
+        if let Some(role) = test_click {
+            self.start_endpoint_test(role, ctx);
         }
         if check_updates_now && !save_clicked {
             // Keep the draft; the check does not close Settings.
