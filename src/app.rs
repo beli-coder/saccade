@@ -509,6 +509,10 @@ struct SaccadeApp {
     image_textures: HashMap<u64, egui::TextureHandle>,
     /// Full-size viewer for the exact image the model received.
     image_viewer: Option<ImagePreview>,
+    /// Estimated section sizes of the request currently in flight, logged
+    /// beside FLM's reported usage when the response finishes.
+    request_estimate: Option<crate::chat::SectionEstimate>,
+    request_body_bytes: usize,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -646,6 +650,8 @@ impl SaccadeApp {
             last_activity: Instant::now(),
             image_textures: HashMap::new(),
             image_viewer: None,
+            request_estimate: None,
+            request_body_bytes: 0,
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
@@ -1066,10 +1072,44 @@ impl SaccadeApp {
                 completion_tokens,
                 usage,
             } => {
+                logging::info(&format!(
+                    "request finish: finish_reason={} completion_tokens={} prompt_tokens={} max_tokens={} tool_calls={}",
+                    finish_reason.as_deref().unwrap_or("-"),
+                    completion_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    prompt_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    self.config.backend.max_tokens,
+                    tool_calls.len(),
+                ));
                 if let Some(u) = &usage {
                     // Backend speed metrics from the include_usage chunk, so the
                     // logs can be compared against direct FLM server speeds.
-                    logging::info(&format!("response usage: {}", u.log_line()));
+                    let est = self.request_estimate.clone();
+                    let reported_prompt = u.prompt_tokens.or(prompt_tokens);
+                    logging::info(&format!(
+                        "response usage: {} finish_reason={} max_tokens={} body_bytes={} prompt_est={} prompt_tokens_reported={} delta={}",
+                        u.log_line(),
+                        finish_reason.as_deref().unwrap_or("-"),
+                        self.config.backend.max_tokens,
+                        self.request_body_bytes,
+                        est.as_ref().map(|e| e.total_est_tokens).unwrap_or(0),
+                        reported_prompt.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                        match (est.as_ref().map(|e| e.total_est_tokens), reported_prompt) {
+                            (Some(e), Some(p)) => (p as i64 - e as i64).to_string(),
+                            _ => "-".into(),
+                        },
+                    ));
+                    if let Some(e) = &est {
+                        logging::info(&format!(
+                            "response vs estimate: system={} tools={} history={} user={} assistant={} tool_msgs={} images={} image_dims={} live_time={} est_total={} flm_prompt_tokens={} flm_completion_tokens={} flm_cached_tokens={} flm_active_kv_tokens={}",
+                            e.system_tokens, e.tools_tokens, e.history_tokens, e.user_tokens,
+                            e.assistant_tokens, e.tool_tokens, e.images, e.images_desc.trim(),
+                            e.live_time_tokens, e.total_est_tokens,
+                            reported_prompt.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            u.completion_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            u.cached_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            u.active_kv_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                        ));
+                    }
                 }
                 let tps = usage
                     .as_ref()
@@ -1490,6 +1530,7 @@ impl SaccadeApp {
             b.max_tokens,
             &system_prompt,
             tool_specs.as_deref(),
+            self.config.history.max_tokens,
         );
         if dropped {
             logging::info(&format!(
@@ -1504,6 +1545,28 @@ impl SaccadeApp {
         // every path: chat, screenshot, tool follow-up, retry) is appended
         // after it, so FLM's prefix cache stays valid.
         let live_time = crate::chat::local_time_line();
+        let est = crate::chat::estimate_sections(&system_prompt, tool_specs.as_deref(), &trimmed, &live_time);
+        logging::info(&format!("request sections: {}", est.log_line()));
+        if let Some(specs) = tool_specs.as_deref() {
+            let parts: Vec<String> = crate::chat::tool_breakdown(specs)
+                .into_iter()
+                .map(|(n, c, t)| format!("{n}={c}ch/{t}tok"))
+                .collect();
+            logging::info(&format!("request tools: {}", parts.join(", ")));
+        }
+        let reasoning_sent = if b.reasoning_param.trim().is_empty() {
+            "none".to_string()
+        } else {
+            let val = if b.reasoning { b.reasoning_on_value.trim() } else { b.reasoning_off_value.trim() };
+            if val.is_empty() { format!("{}(omitted)", b.reasoning_param.trim()) } else { format!("{}={}", b.reasoning_param.trim(), val) }
+        };
+        logging::info(&format!(
+            "request sampling: model={} temperature={} max_tokens={} stream=true include_usage=true {} tools={} tool_choice={} response_format=unset top_p=unset top_k=unset min_p=unset penalties=unset history_cap={} context_tokens={} screenshot_max_edge={}",
+            b.model, temperature, b.max_tokens, reasoning_sent,
+            tool_specs.as_ref().map(|t| t.len()).unwrap_or(0),
+            if tool_specs.as_ref().is_some_and(|t| !t.is_empty()) { "auto" } else { "unset" },
+            self.config.history.max_tokens, b.context_tokens, self.config.screenshot.max_edge,
+        ));
         let body = match template.build_bytes(&trimmed, &live_time) {
             Ok(b) => b,
             Err(e) => {
@@ -1515,6 +1578,8 @@ impl SaccadeApp {
             }
         };
         let rebuild_serialize_ms = t_rebuild.elapsed().as_secs_f64() * 1000.0;
+        self.request_estimate = Some(est);
+        self.request_body_bytes = body.len();
 
         // Placeholder for the streaming answer (added after the payload is built so
         // the empty message is never sent to the backend).
@@ -2066,7 +2131,9 @@ impl SaccadeApp {
                             ui.label("Results per search");
                             ui.add(egui::DragValue::new(&mut d.research.max_results).range(1..=10));
                             ui.label("Max chars per source");
-                            ui.add(egui::DragValue::new(&mut d.research.max_chars_per_source).range(500..=24000));
+                            ui.add(egui::DragValue::new(&mut d.research.max_chars_per_source).range(300..=24000));
+                            ui.label("Max snippet chars");
+                            ui.add(egui::DragValue::new(&mut d.research.max_snippet_chars).range(40..=2000));
                         });
                         ui.horizontal(|ui| {
                             ui.label("Timeout (s)");
@@ -2151,6 +2218,11 @@ impl SaccadeApp {
                         ui.horizontal(|ui| {
                             ui.label("Keep for (days)");
                             ui.add(egui::DragValue::new(&mut d.history.retention_days).range(1..=3650));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Send at most");
+                            ui.add(egui::DragValue::new(&mut d.history.max_tokens).range(0..=8192));
+                            ui.label("tokens of prior conversation (0 = no extra cap)");
                         });
                         ui.checkbox(&mut d.logging.enabled, "Diagnostic log (no conversation content)");
                     });

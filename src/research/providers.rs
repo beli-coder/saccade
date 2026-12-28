@@ -83,7 +83,7 @@ pub async fn web_search(cfg: &ResearchConfig, query: &str, limit: usize) -> Resu
     for (i, r) in results.iter().take(limit).enumerate() {
         let title = str_field(r, "title");
         let link = str_field(r, "url");
-        let snippet = norm_text(&str_field(r, "content"));
+        let snippet = clip_chars(&norm_text(&str_field(r, "content")), cfg.max_snippet_chars);
         if link.is_empty() {
             continue;
         }
@@ -137,7 +137,7 @@ pub async fn search_wikipedia(cfg: &ResearchConfig, query: &str, limit: usize) -
     let mut sources = Vec::new();
     for (i, h) in hits.iter().enumerate() {
         let title = str_field(h, "title");
-        let snippet = norm_text(&str_field(h, "snippet"));
+        let snippet = clip_chars(&norm_text(&str_field(h, "snippet")), cfg.max_snippet_chars);
         let link = wiki_url(&title);
         let id = format!("S{}", i + 1);
         items.push(format!("{id} {title}\n{link}\n{snippet}"));

@@ -318,12 +318,13 @@ pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, budget: u32) {
 /// Extra instruction appended when tools are on. Small local models often
 /// answer from memory or describe a calculation instead of calling the tool;
 /// this reminder is kept short so it does not crowd the context.
-pub const TOOLS_ACTIVE_NOTE: &str = "\n\nTOOLS ARE ENABLED for this request. To call a tool, emit the tool call and stop; its result arrives next. Use `sympy` (bundled, always available), `math` or `calculator` instead of doing math in your head, and call `capture_screen` or a research tool when the request depends on the screen or on external facts. Your answer renders richly: write math as LaTeX in $...$ (inline) or $$...$$ (own line), never ASCII like x^2; for any graph write a fenced ```saccade-plot block containing only JSON with keys title, x_label, y_label and series: [{name, points: [[x, y], ...], color}]; use Markdown pipe tables for comparisons; cite research facts as [S1], [S2], ... matching the tool output.";
+pub const TOOLS_ACTIVE_NOTE: &str = "\n\nTOOLS ARE ENABLED: emit the tool call and stop; its result arrives next. Use the math tools, not mental math. For graphs write a ```saccade-plot block containing only JSON (title, x_label, y_label, series of {name, points, color}); cite research facts as [S1], [S2]; write math as LaTeX in $...$ or $$...$$.";
 
 /// Full system prompt for one request: the user's configured prompt, the
 /// tools reminder when tools are advertised, and the research addendum.
 pub fn build_system_prompt(base: &str, tools_enabled: bool, mode: crate::config::SearchMode) -> String {
-    let mut prompt = base.trim_end().to_string();
+    // Known wording typo in older saved/custom prompts; harmless targeted fix.
+    let mut prompt = base.trim_end().replace("for to solve another", "to solve another");
     if tools_enabled {
         prompt.push_str(TOOLS_ACTIVE_NOTE);
     }
@@ -350,6 +351,155 @@ pub fn truncate_tool_outputs(messages: &mut [ChatMessage], max_chars: usize) {
     }
 }
 
+/// Remove image attachments from everything before the current (last) user
+/// turn in the API copy. Stored conversations keep their images; only the
+/// outbound request is trimmed, replacing a dropped image with a short text
+/// note so the model knows a picture was there. Returns how many were dropped.
+pub fn drop_stale_images(messages: &mut [ChatMessage]) -> usize {
+    let Some(last_user) = messages.iter().rposition(|m| m.role == Role::User) else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for m in messages.iter_mut().take(last_user) {
+        if m.images.is_empty() {
+            continue;
+        }
+        dropped += m.images.len();
+        m.images.clear();
+        if !m.content.trim().is_empty() {
+            m.content.push_str("\n[earlier image omitted]");
+        } else {
+            m.content.push_str("[earlier image omitted]");
+        }
+    }
+    dropped
+}
+
+/// Char/token breakdown of one outbound request (never includes text content).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SectionEstimate {
+    pub system_chars: usize,
+    pub system_tokens: u32,
+    pub tools_count: usize,
+    pub tools_chars: usize,
+    pub tools_tokens: u32,
+    pub messages: usize,
+    pub history_messages: usize,
+    pub history_tokens: u32,
+    pub user_chars: usize,
+    pub user_tokens: u32,
+    pub assistant_chars: usize,
+    pub assistant_tokens: u32,
+    pub tool_msgs: usize,
+    pub tool_chars: usize,
+    pub tool_tokens: u32,
+    pub images: usize,
+    pub images_desc: String,
+    pub image_tokens: u32,
+    pub live_time_chars: usize,
+    pub live_time_tokens: u32,
+    pub total_est_tokens: u32,
+}
+
+/// Per-tool serialized sizes for the request log.
+pub fn tool_breakdown(tools: &[Value]) -> Vec<(String, usize, u32)> {
+    tools
+        .iter()
+        .map(|t| {
+            let name = t["function"]["name"].as_str().unwrap_or("?").to_string();
+            let s = serde_json::to_string(t).unwrap_or_default();
+            (name, s.chars().count(), estimate_tokens_text(&s))
+        })
+        .collect()
+}
+
+/// Estimate each section exactly as it is sent: the live time line is counted
+/// in the latest user message (it is appended to it on the wire).
+pub fn estimate_sections(
+    system_prompt: &str,
+    tools: Option<&[Value]>,
+    messages: &[ChatMessage],
+    time_line: &str,
+) -> SectionEstimate {
+    let mut e = SectionEstimate::default();
+    e.system_chars = system_prompt.chars().count();
+    e.system_tokens = estimate_tokens_text(system_prompt);
+    if let Some(t) = tools {
+        e.tools_count = t.len();
+        let s = serde_json::to_string(t).unwrap_or_default();
+        e.tools_chars = s.chars().count();
+        e.tools_tokens = estimate_tokens_text(&s);
+    }
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            Role::User => {
+                let chars = m.content.chars().count() + if Some(i) == last_user { time_line.chars().count() + 2 } else { 0 };
+                let toks = estimate_tokens_text(&m.content)
+                    + if Some(i) == last_user { estimate_tokens_text(time_line) + 1 } else { 0 };
+                if Some(i) == last_user {
+                    e.user_chars = chars;
+                    e.user_tokens = toks;
+                } else {
+                    e.history_messages += 1;
+                    e.history_tokens += toks + 4;
+                }
+                for img in &m.images {
+                    e.images += 1;
+                    e.image_tokens += estimate_image_tokens(img);
+                    e.images_desc.push_str(&format!("{}x{} {} b64chars={}; ", img.width, img.height, img.mime, img.data_b64.len()));
+                }
+            }
+            Role::Assistant => {
+                e.assistant_chars += m.content.chars().count();
+                e.assistant_tokens += estimate_tokens_text(&m.content) + 4;
+                if let Some(r) = &m.reasoning {
+                    e.assistant_chars += r.chars().count();
+                }
+            }
+            Role::Tool => {
+                e.tool_msgs += 1;
+                e.tool_chars += m.content.chars().count();
+                e.tool_tokens += estimate_tokens_text(&m.content) + 4;
+                for img in &m.images {
+                    e.images += 1;
+                    e.image_tokens += estimate_image_tokens(img);
+                    e.images_desc.push_str(&format!("{}x{} {} b64chars={}; ", img.width, img.height, img.mime, img.data_b64.len()));
+                }
+            }
+            Role::System => {}
+        }
+    }
+    e.messages = messages.len();
+    e.live_time_chars = time_line.chars().count();
+    e.live_time_tokens = estimate_tokens_text(time_line);
+    e.total_est_tokens = e.system_tokens
+        + e.tools_tokens
+        + e.history_tokens
+        + e.user_tokens
+        + e.assistant_tokens
+        + e.tool_tokens
+        + e.image_tokens
+        + 6 * (messages.len() as u32 + 1);
+    e
+}
+
+impl SectionEstimate {
+    pub fn log_line(&self) -> String {
+        format!(
+            "system={}ch/{}tok tools={}({}ch/{}tok) messages={} user={}ch/{}tok history={}msgs/{}tok assistant={}ch/{}tok tool_msgs={}({}ch/{}tok) images={}[{}]/{}est live_time={}ch/{}tok total_est={}tok",
+            self.system_chars, self.system_tokens,
+            self.tools_count, self.tools_chars, self.tools_tokens,
+            self.messages, self.user_chars, self.user_tokens,
+            self.history_messages, self.history_tokens,
+            self.assistant_chars, self.assistant_tokens,
+            self.tool_msgs, self.tool_chars, self.tool_tokens,
+            self.images, self.images_desc.trim(), self.image_tokens,
+            self.live_time_chars, self.live_time_tokens, self.total_est_tokens,
+        )
+    }
+}
+
 /// Build the messages that are actually sent for one request: drop old turns
 /// until the conversation fits the configured context after reserving room
 /// for the answer, the system prompt and the tool schemas.
@@ -361,16 +511,23 @@ pub fn trim_for_request(
     max_tokens: u32,
     system_prompt: &str,
     tools: Option<&[Value]>,
+    history_cap_tokens: u32,
 ) -> (Vec<ChatMessage>, bool) {
     let reserved = estimate_tokens_text(system_prompt)
         + tools.map(estimate_tools_tokens).unwrap_or(0)
         + REQUEST_SAFETY_TOKENS;
-    let budget = context_tokens
+    let mut budget = context_tokens
         .saturating_sub(max_tokens)
         .saturating_sub(reserved)
         .max(128);
+    if history_cap_tokens > 0 {
+        budget = budget.min(history_cap_tokens);
+    }
     let mut out = messages.to_vec();
     let before = out.len();
+    // Stale screenshots from earlier turns are not resent; the current turn's
+    // images stay.
+    drop_stale_images(&mut out);
     trim_to_budget(&mut out, budget);
     // A single huge tool result can still exceed what is left of the budget:
     // cap each tool message at a few characters per remaining token.
@@ -643,7 +800,7 @@ mod tests {
         }
         // 1608 tokens of history; with a 640-token answer budget and the safety
         // reserve, a 2000-token window cannot hold all 12 exchanges.
-        let (out, trimmed) = trim_for_request(&msgs, 2000, 640, "system prompt", None);
+        let (out, trimmed) = trim_for_request(&msgs, 2000, 640, "system prompt", None, 0);
         assert!(trimmed);
         assert!(out.len() < msgs.len());
         // The newest exchange is always present.
@@ -659,9 +816,58 @@ mod tests {
             ChatMessage::user("read it"),
             ChatMessage::tool("c1", "x".repeat(50_000)),
         ];
-        let (out, _) = trim_for_request(&msgs, 2048, 256, "sys", None);
+        let (out, _) = trim_for_request(&msgs, 2048, 256, "sys", None, 0);
         let tool = out.iter().find(|m| m.role == Role::Tool).unwrap();
         assert!(tool.content.chars().count() <= 12_000);
         assert!(tool.content.ends_with("[tool output truncated to fit the context window]"));
+    }
+
+    #[test]
+    fn stale_images_are_not_resent_but_current_image_is() {
+        let img = |tag: &str| ImageAttachment {
+            mime: "image/jpeg".into(),
+            data_b64: tag.into(),
+            width: 1600,
+            height: 1000,
+            label: Some(tag.into()),
+        };
+        let mut msgs = vec![
+            ChatMessage::user("look").with_images(vec![img("old.png")]),
+            ChatMessage::assistant("I see it."),
+            ChatMessage::user("now this").with_images(vec![img("new.png")]),
+        ];
+        let (out, _) = trim_for_request(&msgs, 8192, 640, "sys", None, 1024);
+        assert!(out[0].images.is_empty(), "stale image must be dropped from the API copy");
+        assert!(out[0].content.contains("[earlier image omitted]"));
+        assert_eq!(out[2].images.len(), 1, "current-turn image stays");
+        assert_eq!(out[2].images[0].data_b64, "new.png");
+        // The stored conversation keeps its attachments.
+        assert_eq!(msgs[0].images.len(), 1);
+    }
+
+    #[test]
+    fn history_cap_bounds_prior_turns() {
+        let mut msgs = Vec::new();
+        for i in 0..30 {
+            msgs.push(ChatMessage::user(format!("question {i} {}", "detail ".repeat(20))));
+            msgs.push(ChatMessage::assistant(format!("answer {i} {}", "more ".repeat(20))));
+        }
+        let (unbounded, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 0);
+        let (capped, _) = trim_for_request(&msgs, 32768, 256, "sys", None, 300);
+        assert!(unbounded.len() > capped.len());
+        assert_eq!(capped.last().unwrap().content, msgs.last().unwrap().content);
+        let hist: Vec<_> = capped.iter().take(capped.len() - 1).collect();
+        assert!(estimate_messages_tokens(&hist.iter().map(|m| (*m).clone()).collect::<Vec<_>>()) <= 300);
+    }
+
+    #[test]
+    fn section_estimate_counts_live_time_in_user_only() {
+        let msgs = vec![ChatMessage::user("hello")];
+        let time_line = "Current date/time: 2026-12-28 03:00 (Monday, UTC+00:00)";
+        let e = estimate_sections("sys prompt", None, &msgs, time_line);
+        assert_eq!(e.live_time_chars, time_line.chars().count());
+        assert!(e.user_tokens > estimate_tokens_text("hello"));
+        assert_eq!(e.history_tokens, 0);
+        assert!(e.total_est_tokens >= e.system_tokens + e.user_tokens);
     }
 }
