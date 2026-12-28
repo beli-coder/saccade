@@ -456,6 +456,9 @@ pub struct UiConfig {
     pub start_with_windows: bool,
     /// Check GitHub Releases at startup and self-update when a newer build exists.
     pub auto_update: bool,
+    /// Start a fresh conversation when the next chat happens after this many
+    /// minutes of inactivity (0 disables). Default 5.
+    pub new_chat_after_minutes: u32,
 }
 
 impl Default for UiConfig {
@@ -471,6 +474,7 @@ impl Default for UiConfig {
             size: None,
             start_with_windows: false,
             auto_update: true,
+            new_chat_after_minutes: 5,
         }
     }
 }
@@ -685,6 +689,11 @@ mod tests {
         assert!(warn.is_some());
         assert_eq!(cfg, Config::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_chat_after_idle_defaults_to_five_minutes() {
+        assert_eq!(Config::default().ui.new_chat_after_minutes, 5);
     }
 
     #[test]

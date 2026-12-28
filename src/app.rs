@@ -415,6 +415,10 @@ struct SaccadeApp {
     template_cache: Option<(String, RequestTemplate)>,
     /// Instrumentation for the tool-call turn in progress.
     tool_turn: Option<ToolTurnTiming>,
+    /// Last time the user interacted with the chat (send, turn finished, the
+    /// window was shown or hidden). An idle gap longer than
+    /// `ui.new_chat_after_minutes` starts a new conversation on the next chat.
+    last_activity: Instant,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -544,6 +548,7 @@ impl SaccadeApp {
             backend_busy: false,
             template_cache: None,
             tool_turn: None,
+            last_activity: Instant::now(),
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
@@ -790,8 +795,8 @@ impl SaccadeApp {
                     }
                     HotkeyKind::Screenshot => {
                         self.prev_window = Some(h.prev_hwnd);
-                        self.attach_window_capture(h.prev_hwnd, h.prev_app.as_deref());
                         self.show_window(ctx);
+                        self.attach_window_capture(h.prev_hwnd, h.prev_app.as_deref());
                     }
                     HotkeyKind::Region => {
                         self.hide_window(ctx);
@@ -814,16 +819,19 @@ impl SaccadeApp {
                         }
                     }
                     HotkeyKind::SelectText => {
-                        match win::capture_selected_text() {
+                        // Capture before showing the window (showing it would
+                        // steal the selection); show before attaching so an idle
+                        // reset does not clear the captured text.
+                        let captured = win::capture_selected_text();
+                        self.show_window(ctx);
+                        match captured {
                             Some(text) => {
                                 if !self.input.is_empty() {
                                     self.input.push(' ');
                                 }
                                 self.input.push_str(text.trim());
-                                self.show_window(ctx);
                             }
                             None => {
-                                self.show_window(ctx);
                                 self.status = Some("No selected text found in the foreground window.".into());
                             }
                         }
@@ -831,19 +839,19 @@ impl SaccadeApp {
                 }
             }
             PlatformEvent::RegionResult(cap) => {
+                self.show_window(ctx);
                 if let Some(cap) = cap {
                     self.attach_capture(&cap.image, &cap.label);
                 }
-                self.show_window(ctx);
             }
             PlatformEvent::SelectedText(text) => {
+                self.show_window(ctx);
                 if let Some(t) = text {
                     if !self.input.is_empty() {
                         self.input.push(' ');
                     }
                     self.input.push_str(t.trim());
                 }
-                self.show_window(ctx);
             }
             PlatformEvent::TrayShow => self.show_window(ctx),
             PlatformEvent::TraySettings => {
@@ -991,6 +999,7 @@ impl SaccadeApp {
                 self.stream_abort = None;
                 self.busy = false;
                 self.error = Some(message);
+                self.note_activity();
                 // Drop an empty placeholder so the transcript has no blank bubble.
                 if let Some(last) = self.conv.messages.last() {
                     if last.role == Role::Assistant
@@ -1006,8 +1015,48 @@ impl SaccadeApp {
 
     // ----------------------------------------------------------------- window
 
+    /// Start a fresh conversation when the next chat happens after more than
+    /// `ui.new_chat_after_minutes` of inactivity (0 disables it). Called when
+    /// the window is shown and again just before a message is sent, so both
+    /// "came back later" and "left the window open" begin a new chat. Returns
+    /// true when a reset happened.
+    fn maybe_new_chat_after_idle(&mut self, ctx: &egui::Context) -> bool {
+        let limit = self.config.ui.new_chat_after_minutes;
+        let idle = self.last_activity.elapsed();
+        if !crate::chat::should_start_new_chat(
+            idle.as_secs(),
+            limit,
+            !self.conv.messages.is_empty(),
+            self.busy,
+        ) {
+            return false;
+        }
+        let mins = idle.as_secs() / 60;
+        logging::info(&format!(
+            "new chat after {:.1} min idle (limit {limit} min)",
+            idle.as_secs_f64() / 60.0
+        ));
+        self.new_conversation(ctx);
+        self.status = Some(format!("Started a new chat after {mins} min away."));
+        true
+    }
+
+    /// Mark the current instant as chat activity, but only while the window is
+    /// on screen: work that finishes in the background must not shorten an
+    /// away gap the user is still in.
+    fn note_activity(&mut self) {
+        if self.visible {
+            self.last_activity = Instant::now();
+        }
+    }
+
     fn show_window(&mut self, ctx: &egui::Context) {
         self.visible = true;
+        // Check before any caller attaches a capture or selected text: a reset
+        // here clears the old conversation's input and attachments, so the
+        // hotkey paths below reorder their show before attaching.
+        self.maybe_new_chat_after_idle(ctx);
+        self.last_activity = Instant::now();
         self.focus_input = true;
         // A minimized window must be explicitly un-minimized; Visible(true) and
         // Focus alone leave it in the taskbar, so the hotkey looked dead while
@@ -1026,6 +1075,11 @@ impl SaccadeApp {
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
+        // The away clock starts when the visible window is dismissed; hiding
+        // an already-hidden window (region hotkey start) must not erase it.
+        if self.visible {
+            self.last_activity = Instant::now();
+        }
         self.visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -1128,6 +1182,10 @@ impl SaccadeApp {
         if text.is_empty() && images.is_empty() {
             return;
         }
+        // The next chat after a long pause starts a new conversation, while
+        // still sending what was just typed or attached.
+        self.maybe_new_chat_after_idle(ctx);
+        self.last_activity = Instant::now();
         if self.send_started.is_none() {
             self.send_started = Some(Instant::now());
         }
@@ -1154,6 +1212,7 @@ impl SaccadeApp {
                 self.error = Some(e);
                 self.template_cache = None;
                 self.tool_turn = None;
+                self.note_activity();
                 return;
             }
         };
@@ -1237,6 +1296,7 @@ impl SaccadeApp {
                 self.busy = false;
                 self.error = Some(format!("could not serialize request: {e}"));
                 self.tool_turn = None;
+                self.note_activity();
                 return;
             }
         };
@@ -1343,6 +1403,7 @@ impl SaccadeApp {
         self.busy = false;
         self.status = Some("Stopped.".into());
         self.save_conversation();
+        self.note_activity();
         ctx.request_repaint();
     }
 
@@ -1350,6 +1411,7 @@ impl SaccadeApp {
         self.busy = false;
         self.stream_abort = None;
         self.save_conversation();
+        self.note_activity();
     }
 
     fn save_conversation(&mut self) {
@@ -1753,6 +1815,16 @@ impl SaccadeApp {
                         );
                         ui.label(
                             "Adds a per-user Run entry for the executable that is running now — move the .exe first, then save settings.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("New chat after being idle for");
+                            ui.add(
+                                egui::DragValue::new(&mut d.ui.new_chat_after_minutes).range(0..=240),
+                            );
+                            ui.label("minutes (0 = never)");
+                        });
+                        ui.label(
+                            "When the next chat happens after this long without returning to Saccade, it starts a fresh conversation; the old one stays in History.",
                         );
                     });
 

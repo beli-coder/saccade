@@ -463,6 +463,13 @@ pub fn messages_to_api(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Val
     out
 }
 
+/// Whether an idle gap should start a fresh conversation before the next chat.
+/// `minutes == 0` disables the reset; an in-flight turn or an empty
+/// conversation is never reset.
+pub fn should_start_new_chat(idle_secs: u64, minutes: u32, has_messages: bool, busy: bool) -> bool {
+    minutes > 0 && !busy && has_messages && idle_secs >= u64::from(minutes) * 60
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +601,20 @@ mod tests {
         let research = build_system_prompt("Base prompt.", true, SearchMode::Research);
         assert!(research.contains("RESEARCH MODE IS ON"));
         assert!(research.contains("[S1]"));
+    }
+
+    #[test]
+    fn new_chat_after_idle_threshold() {
+        assert!(!should_start_new_chat(299, 5, true, false));
+        assert!(should_start_new_chat(300, 5, true, false));
+        assert!(should_start_new_chat(900, 5, true, false));
+        // Disabled, empty conversation, or busy turn never reset.
+        assert!(!should_start_new_chat(900, 0, true, false));
+        assert!(!should_start_new_chat(900, 5, false, false));
+        assert!(!should_start_new_chat(900, 5, true, true));
+        // A custom threshold is honoured.
+        assert!(should_start_new_chat(60, 1, true, false));
+        assert!(!should_start_new_chat(59, 1, true, false));
     }
 
     #[test]
