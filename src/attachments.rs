@@ -29,7 +29,9 @@ pub fn encode_image(
         let scale = max_edge as f32 / longest as f32;
         let nw = ((image.width() as f32 * scale).round() as u32).max(1);
         let nh = ((image.height() as f32 * scale).round() as u32).max(1);
-        dynimg = dynimg.resize_exact(nw, nh, FilterType::Triangle);
+        // CatmullRom keeps small text sharper than Triangle/bilinear when a
+        // full monitor or large window is scaled down to max_edge.
+        dynimg = dynimg.resize_exact(nw, nh, FilterType::CatmullRom);
     }
     let (w, h) = (dynimg.width(), dynimg.height());
     let (mime, bytes) = match format {

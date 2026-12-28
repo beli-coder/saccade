@@ -18,7 +18,7 @@ use crate::attachments;
 use crate::chat::{ChatMessage, Conversation, ImageAttachment, Role, ToolCall};
 use crate::config::{self, Config, ScreenshotFormat, ThemeMode};
 use crate::logging;
-use crate::platform::{HotkeyKind, PlatformEvent};
+use crate::platform::{Capture, HotkeyKind, PlatformEvent};
 use crate::platform::win;
 use crate::fastpath::{RequestTemplate, ToolTimings};
 use crate::provider::{ChatParams, Provider, ProviderEvent};
@@ -360,6 +360,72 @@ struct ToolTurnTiming {
     tools: Vec<String>,
 }
 
+/// The image viewer window: shows the exact decoded attachment the model
+/// received, keyed like the thumbnail texture cache.
+struct ImagePreview {
+    att: ImageAttachment,
+}
+
+/// Cheap identity for a thumbnail/viewer texture: the fields plus the ends of
+/// the base64 payload, so full images do not have to be hashed every frame.
+fn image_key(im: &ImageAttachment) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    im.mime.hash(&mut h);
+    im.width.hash(&mut h);
+    im.height.hash(&mut h);
+    im.label.hash(&mut h);
+    im.data_b64.len().hash(&mut h);
+    let bytes = im.data_b64.as_bytes();
+    let tail = bytes.len().saturating_sub(32);
+    bytes.get(..32).hash(&mut h);
+    bytes.get(tail..).hash(&mut h);
+    h.finish()
+}
+
+fn preview_texture(
+    cache: &mut HashMap<u64, egui::TextureHandle>,
+    ctx: &egui::Context,
+    im: &ImageAttachment,
+) -> Option<egui::TextureHandle> {
+    let key = image_key(im);
+    if let Some(tex) = cache.get(&key) {
+        return Some(tex.clone());
+    }
+    let rgba = attachments::decode_to_rgba(im)?;
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    let tex = ctx.load_texture(format!("image-{key:016x}"), color, egui::TextureOptions::LINEAR);
+    cache.insert(key, tex.clone());
+    Some(tex)
+}
+
+fn attachment_kb(im: &ImageAttachment) -> usize {
+    // base64 is 4 chars per 3 bytes.
+    (im.data_b64.len() * 3 / 4) / 1024
+}
+
+/// Draw a clickable thumbnail; returns true when clicked.
+fn image_thumb(
+    cache: &mut HashMap<u64, egui::TextureHandle>,
+    ui: &mut egui::Ui,
+    im: &ImageAttachment,
+) -> bool {
+    match preview_texture(cache, ui.ctx(), im) {
+        Some(tex) => ui
+            .add(
+                egui::Image::new(&tex)
+                    .max_size(egui::vec2(240.0, 150.0))
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_text("Click to see the exact image the model received")
+            .clicked(),
+        None => false,
+    }
+}
+
 struct SaccadeApp {
     config: Config,
     config_path: PathBuf,
@@ -395,6 +461,10 @@ struct SaccadeApp {
     pending_screen_capture: Option<String>,
     tool_round: usize,
     prev_window: Option<isize>,
+    /// Window the user was looking at when Saccade last opened (or the last
+    /// foreign foreground window), used to target screenshots. Cleared when a
+    /// tool opens a new window so the next capture checks the actual screen.
+    capture_hint: Option<isize>,
     quitting: bool,
     /// Cached HTTP client for the current backend URL (rebuilt on settings change).
     provider: Option<(String, Arc<Provider>)>,
@@ -419,6 +489,10 @@ struct SaccadeApp {
     /// window was shown or hidden). An idle gap longer than
     /// `ui.new_chat_after_minutes` starts a new conversation on the next chat.
     last_activity: Instant,
+    /// Thumbnail textures for attached/captured images, built on first use.
+    image_textures: HashMap<u64, egui::TextureHandle>,
+    /// Full-size viewer for the exact image the model received.
+    image_viewer: Option<ImagePreview>,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -537,6 +611,7 @@ impl SaccadeApp {
             pending_screen_capture: None,
             tool_round: 0,
             prev_window: None,
+            capture_hint: None,
             quitting: false,
             provider: None,
             models: Vec::new(),
@@ -549,6 +624,8 @@ impl SaccadeApp {
             template_cache: None,
             tool_turn: None,
             last_activity: Instant::now(),
+            image_textures: HashMap::new(),
+            image_viewer: None,
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
@@ -790,13 +867,23 @@ impl SaccadeApp {
             PlatformEvent::Hotkey(h) => {
                 match h.kind {
                     HotkeyKind::Open => {
-                        self.prev_window = Some(h.prev_hwnd);
+                        self.remember_prev_window(h.prev_hwnd);
                         self.show_window(ctx);
                     }
                     HotkeyKind::Screenshot => {
-                        self.prev_window = Some(h.prev_hwnd);
+                        // Capture the window the user was actually looking at,
+                        // with Saccade hidden, BEFORE showing the window again:
+                        // the grab reads the screen, so a visible Saccade
+                        // sitting over the target (or Saccade itself being the
+                        // foreground window) would be captured instead.
+                        let target = self.capture_target(h.prev_hwnd, h.prev_app.as_deref());
+                        if let Some((hwnd, _)) = &target {
+                            self.prev_window = Some(*hwnd);
+                            self.capture_hint = Some(*hwnd);
+                        }
+                        let cap = target.and_then(|(hwnd, _)| self.grab_window(hwnd));
                         self.show_window(ctx);
-                        self.attach_window_capture(h.prev_hwnd, h.prev_app.as_deref());
+                        self.attach_window_capture(cap, h.prev_app.as_deref());
                     }
                     HotkeyKind::Region => {
                         self.hide_window(ctx);
@@ -804,11 +891,17 @@ impl SaccadeApp {
                     }
                     HotkeyKind::Solve => {
                         // One keystroke: fresh conversation, capture the window
-                        // that had focus, ask, and send — no typing.
-                        self.prev_window = Some(h.prev_hwnd);
+                        // that had focus, ask, and send — no typing. Capture
+                        // while Saccade is hidden (see Screenshot above).
+                        let target = self.capture_target(h.prev_hwnd, h.prev_app.as_deref());
+                        if let Some((hwnd, _)) = &target {
+                            self.prev_window = Some(*hwnd);
+                            self.capture_hint = Some(*hwnd);
+                        }
+                        let cap = target.and_then(|(hwnd, _)| self.grab_window(hwnd));
                         self.new_conversation(ctx);
                         self.show_window(ctx);
-                        self.attach_window_capture(h.prev_hwnd, h.prev_app.as_deref());
+                        self.attach_window_capture(cap, h.prev_app.as_deref());
                         if self.attachments.is_empty() {
                             // Capture failed: leave the prompt in the box so the
                             // user can retry or attach something else.
@@ -1074,6 +1167,39 @@ impl SaccadeApp {
         ctx.request_repaint();
     }
 
+    /// Remember a foreign foreground window for "restore focus on dismiss"
+    /// and as the screenshot target when Saccade itself has the foreground.
+    fn remember_prev_window(&mut self, hwnd: isize) {
+        if hwnd != 0 && !win::is_own_window(hwnd) {
+            self.prev_window = Some(hwnd);
+            self.capture_hint = Some(hwnd);
+        }
+    }
+
+    /// Window the user was actually looking at for a hotkey capture. When
+    /// Saccade's own window held the foreground (it was left open), fall back
+    /// to the last foreign window recorded when Saccade was shown.
+    fn capture_target(&self, prev_hwnd: isize, prev_app: Option<&str>) -> Option<(isize, Option<String>)> {
+        if prev_hwnd != 0 && !win::is_own_window(prev_hwnd) {
+            return Some((prev_hwnd, prev_app.map(str::to_string)));
+        }
+        self.capture_hint
+            .or(self.prev_window)
+            .filter(|h| *h != 0 && !win::is_own_window(*h))
+            .map(|h| (h, None))
+    }
+
+    /// Capture a foreign window while ensuring Saccade is not on screen: the
+    /// capture is read from the screen, so an open Saccade window over the
+    /// target's rectangle would end up in the shot instead of the content.
+    fn grab_window(&mut self, hwnd: isize) -> Option<Capture> {
+        if self.visible {
+            self.visible = false;
+            win::hide_own_window_now();
+        }
+        win::capture_window(hwnd)
+    }
+
     fn hide_window(&mut self, ctx: &egui::Context) {
         // The away clock starts when the visible window is dismissed; hiding
         // an already-hidden window (region hotkey start) must not erase it.
@@ -1116,9 +1242,22 @@ impl SaccadeApp {
             Some(label.to_string()),
         ) {
             Ok(att) => {
+                let shown_label = if label.is_empty() { "screen capture" } else { label };
+                logging::info(&format!(
+                    "attachment: {} raw {}×{} → sent {}×{} {} ~{} KB (max_edge {}, q{})",
+                    shown_label,
+                    image.width(),
+                    image.height(),
+                    att.width,
+                    att.height,
+                    att.mime,
+                    attachment_kb(&att),
+                    s.max_edge,
+                    s.jpeg_quality
+                ));
                 self.status = Some(format!(
                     "Attached {} ({}×{})",
-                    if label.is_empty() { "screen capture" } else { label },
+                    shown_label,
                     att.width,
                     att.height
                 ));
@@ -1129,13 +1268,13 @@ impl SaccadeApp {
         }
     }
 
-    fn attach_window_capture(&mut self, hwnd: isize, app: Option<&str>) {
-        match win::capture_window(hwnd) {
+    fn attach_window_capture(&mut self, cap: Option<Capture>, app: Option<&str>) {
+        match cap {
             Some(cap) => {
-                let label = match (app, cap.label.is_empty()) {
-                    (Some(a), true) => a.to_string(),
-                    (Some(a), false) => format!("{a} — {}", cap.label),
-                    (None, _) => cap.label,
+                let label = if cap.label.is_empty() {
+                    app.unwrap_or("screen capture").to_string()
+                } else {
+                    cap.label
                 };
                 self.attach_capture(&cap.image, &label);
             }
@@ -1477,6 +1616,12 @@ impl SaccadeApp {
         if let Some(tt) = self.tool_turn.as_mut() {
             tt.exec_ms += exec_ms;
         }
+        if matches!(name.as_str(), "open_url" | "open_app" | "open_path") {
+            // A new window was opened by Saccade: the window that had focus
+            // when Saccade appeared is no longer what the user is looking at,
+            // so a following capture_screen checks the screen instead.
+            self.capture_hint = None;
+        }
         self.finish_tool(call.id, result, ctx);
     }
 
@@ -1517,7 +1662,15 @@ impl SaccadeApp {
         // queued egui Visible(false) was not applied before the capture, so the
         // screenshot used to include Saccade's own window.
         win::hide_own_window_now();
-        let cap = win::capture_monitor_at_cursor();
+        // Prefer the window the user was looking at when Saccade opened: its
+        // own pixels are much sharper inside the same image budget than a
+        // whole-monitor grab, and it picks the right display on multi-monitor
+        // setups. Fall back to the monitor under the cursor.
+        let from_window = self
+            .capture_hint
+            .filter(|h| *h != 0 && !win::is_own_window(*h))
+            .and_then(win::capture_window);
+        let cap = from_window.or_else(win::capture_monitor_at_cursor);
         self.show_window(ctx);
         let result = match cap {
             Some(cap) => {
@@ -1530,6 +1683,18 @@ impl SaccadeApp {
                     Some(cap.label.clone()),
                 ) {
                     Ok(att) => {
+                        logging::info(&format!(
+                            "screen capture tool: {} raw {}×{} → sent {}×{} {} ~{} KB (max_edge {}, q{})",
+                            cap.label,
+                            cap.image.width(),
+                            cap.image.height(),
+                            att.width,
+                            att.height,
+                            att.mime,
+                            attachment_kb(&att),
+                            s.max_edge,
+                            s.jpeg_quality
+                        ));
                         let text = format!(
                             "Screen captured ({}): {}×{} px. The image is attached in the next message.",
                             cap.label, att.width, att.height
@@ -1663,6 +1828,8 @@ impl SaccadeApp {
         self.pending_screen_capture = None;
         self.input.clear();
         self.attachments.clear();
+        self.image_textures.clear();
+        self.image_viewer = None;
         self.error = None;
         self.status = None;
         self.focus_input = true;
@@ -1978,6 +2145,8 @@ impl SaccadeApp {
                 self.queued_tools.clear();
                 self.pending_confirm = None;
                 self.show_history = false;
+                self.image_textures.clear();
+                self.image_viewer = None;
                 self.error = None;
                 self.status = None;
                 ctx.request_repaint();
@@ -1989,12 +2158,16 @@ impl SaccadeApp {
 
     fn message_ui(&mut self, ui: &mut egui::Ui, idx: usize) {
         let msg = &self.conv.messages[idx];
+        let mut open_preview: Option<ImageAttachment> = None;
         match msg.role {
             Role::User => {
                 ui.label(RichText::new("You").strong().small());
                 if !msg.images.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for im in &msg.images {
+                            if image_thumb(&mut self.image_textures, ui, im) {
+                                open_preview = Some(im.clone());
+                            }
                             let label = im
                                 .label
                                 .clone()
@@ -2045,15 +2218,22 @@ impl SaccadeApp {
             }
             Role::Tool => {
                 let content = msg.content.clone();
-                for im in &msg.images {
-                    ui.label(
-                        RichText::new(format!(
-                            "Image: {}",
-                            im.label.clone().unwrap_or_else(|| "screen capture".into())
-                        ))
-                        .small()
-                        .weak(),
-                    );
+                if !msg.images.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for im in &msg.images {
+                            if image_thumb(&mut self.image_textures, ui, im) {
+                                open_preview = Some(im.clone());
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Image: {}",
+                                    im.label.clone().unwrap_or_else(|| "screen capture".into())
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                    });
                 }
                 egui::CollapsingHeader::new("Tool result")
                     .id_salt(("tool", idx))
@@ -2066,6 +2246,59 @@ impl SaccadeApp {
             Role::System => {
                 ui.label(RichText::new(msg.content.as_str()).weak().small());
             }
+        }
+        if let Some(im) = open_preview {
+            self.image_viewer = Some(ImagePreview { att: im });
+        }
+    }
+
+    /// Full-size window showing the exact image the model received (already
+    /// resized/encoded with the current screenshot settings).
+    fn image_viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.image_viewer.take() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Image the model saw")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([760.0, 560.0])
+            .show(ctx, |ui| {
+                let label = viewer
+                    .att
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| "screen capture".into());
+                ui.label(RichText::new(label).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "Sent copy: {}×{} px · {} · ~{} KB — decoded from the attachment the model received (resize, encode and quality settings already applied).",
+                        viewer.att.width,
+                        viewer.att.height,
+                        viewer.att.mime,
+                        attachment_kb(&viewer.att)
+                    ))
+                    .small(),
+                );
+                ui.separator();
+                if let Some(tex) = preview_texture(&mut self.image_textures, ui.ctx(), &viewer.att) {
+                    let w = viewer.att.width.max(1) as f32;
+                    let h = viewer.att.height.max(1) as f32;
+                    let avail = ui.available_size();
+                    let scale = (avail.x / w).min(avail.y / h).clamp(0.05, 3.0);
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        ui.add(
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(egui::vec2(w * scale, h * scale)),
+                        );
+                    });
+                } else {
+                    ui.label("The image could not be decoded.");
+                }
+            });
+        if open {
+            self.image_viewer = Some(viewer);
         }
     }
 }
@@ -2347,18 +2580,27 @@ impl eframe::App for SaccadeApp {
             if !self.attachments.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     let mut remove: Option<usize> = None;
+                    let mut open_preview: Option<ImageAttachment> = None;
                     for (i, att) in self.attachments.iter().enumerate() {
                         let label = att
                             .label
                             .clone()
                             .unwrap_or_else(|| format!("image {}×{}", att.width, att.height));
-                        if ui
-                            .small_button(format!("{label}  ×"))
-                            .on_hover_text("Remove attachment")
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
+                        ui.vertical(|ui| {
+                            if image_thumb(&mut self.image_textures, ui, att) {
+                                open_preview = Some(att.clone());
+                            }
+                            if ui
+                                .small_button(format!("{label}  ×"))
+                                .on_hover_text("Remove attachment")
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(im) = open_preview {
+                        self.image_viewer = Some(ImagePreview { att: im });
                     }
                     if let Some(i) = remove {
                         self.attachments.remove(i);
@@ -2484,6 +2726,7 @@ impl eframe::App for SaccadeApp {
         if self.show_history {
             self.history_ui(ctx);
         }
+        self.image_viewer_ui(ctx);
 
         // Light repaint cadence only while a background tool is running.
         if self.awaiting_async_tool.is_some() {

@@ -1150,6 +1150,15 @@ fn find_own_window() -> HWND {
     ctx.found
 }
 
+/// True when `hwnd` is Saccade's own window (not the tray/hotkey helper).
+pub fn is_own_window(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let own = find_own_window();
+    !own.is_null() && own as isize == hwnd
+}
+
 /// Hide Saccade's window immediately with Win32, wait until it is really
 /// invisible, then flush the desktop compositor so a following screen capture
 /// cannot contain Saccade's own window. The egui `Visible(false)` viewport
