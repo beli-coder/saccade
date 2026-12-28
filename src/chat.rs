@@ -66,6 +66,18 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Source tag for an escalated or fallback answer, e.g. "Glimmer 1.5" or
+    /// "qwen3.5-dflash2:9b fallback". None for an ordinary local answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Inline notice shown under the message (unreachable, vision disabled,
+    /// "Reasoning hit max_tokens", canceled/timeout, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// Set when the message is an escalated answer whose retry actions make
+    /// sense (truncated or failed escalation).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retryable: bool,
 }
 
 impl ChatMessage {
@@ -78,6 +90,9 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             model: None,
+            source: None,
+            notice: None,
+            retryable: false,
         }
     }
 
@@ -90,6 +105,9 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             model: None,
+            source: None,
+            notice: None,
+            retryable: false,
         }
     }
 
@@ -102,6 +120,9 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             model: None,
+            source: None,
+            notice: None,
+            retryable: false,
         }
     }
 
@@ -121,6 +142,23 @@ pub struct Conversation {
     pub messages: Vec<ChatMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Escalation state pinned for this chat (sticky routing, pinned date and
+    /// reasoning effort). Resets on + New or Back to Local.
+    #[serde(default)]
+    pub escalation: EscalationState,
+}
+
+/// Per-conversation escalation memory, persisted with the chat.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EscalationState {
+    /// Subsequent user turns route directly to the escalated model.
+    pub sticky: bool,
+    /// YYYY-MM-DD captured on first escalation so midnight rollover does not
+    /// invalidate the server's prompt cache.
+    pub pinned_date: Option<String>,
+    /// Reasoning effort pinned for the session on first escalation.
+    pub pinned_reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +179,7 @@ impl Conversation {
             updated_at: now,
             messages: Vec::new(),
             model: None,
+            escalation: EscalationState::default(),
         }
     }
 

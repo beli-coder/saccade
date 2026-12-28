@@ -286,6 +286,18 @@ impl StreamState {
         self.finish_reason.as_deref()
     }
 
+    pub fn prompt_tokens(&self) -> Option<u64> {
+        self.prompt_tokens
+    }
+
+    pub fn completion_tokens(&self) -> Option<u64> {
+        self.completion_tokens
+    }
+
+    pub fn usage(&self) -> &UsageMetrics {
+        &self.usage
+    }
+
     /// True when the stream reached a terminal state (`[DONE]`, error, or a
     /// finish_reason/usage-only frame that followed it).
     pub fn is_terminal(&self) -> bool {

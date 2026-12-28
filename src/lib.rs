@@ -12,6 +12,7 @@ pub mod bundled_python;
 pub mod chat;
 pub mod citations;
 pub mod config;
+pub mod escalation;
 pub mod fastpath;
 pub mod header;
 pub mod flm;

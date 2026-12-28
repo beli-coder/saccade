@@ -147,6 +147,7 @@ pub struct Config {
     pub tools: ToolsConfig,
     pub research: ResearchConfig,
     pub logging: LoggingConfig,
+    pub escalation: EscalationConfig,
     pub system_prompt: String,
 }
 
@@ -162,13 +163,14 @@ impl Default for Config {
             tools: ToolsConfig::default(),
             research: ResearchConfig::default(),
             logging: LoggingConfig::default(),
+            escalation: EscalationConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
         }
     }
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 10;
+pub const CONFIG_VERSION: u32 = 11;
 
 impl Config {
     /// Version 1 -> 2: FastFlowLM auto-start became a real feature. v1 files
@@ -329,6 +331,12 @@ impl Config {
             }
             self.version = 10;
         }
+        if self.version < 11 {
+            // Version 10 -> 11: added the `escalation` section (model
+            // escalation to Muse Glimmer 1.5). Older files have no section, so
+            // serde fills the full default; no existing field changes.
+            self.version = 11;
+        }
     }
 
     /// Load a config file. Missing file -> defaults (no warning). Invalid file ->
@@ -428,7 +436,119 @@ impl Config {
         if !(250..=5000).contains(&self.research.min_interval_ms) {
             errs.push("research.min_interval_ms must be between 250 and 5000".into());
         }
+        let esc = &self.escalation;
+        if esc.enabled {
+            if !is_http_url(&esc.base_url) {
+                errs.push("escalation.base_url must be an http(s) URL".into());
+            }
+            if esc.model.trim().is_empty() {
+                errs.push("escalation.model is empty".into());
+            }
+            if esc.label.trim().is_empty() {
+                errs.push("escalation.label is empty".into());
+            }
+        }
+        if !(100..=600_000).contains(&esc.connect_timeout_ms) {
+            errs.push("escalation.connect_timeout_ms must be between 100 and 600000".into());
+        }
+        if !(100..=600_000).contains(&esc.first_token_timeout_ms) {
+            errs.push("escalation.first_token_timeout_ms must be between 100 and 600000".into());
+        }
+        if !(100..=3_600_000).contains(&esc.request_timeout_ms) {
+            errs.push("escalation.request_timeout_ms must be between 100 and 3600000".into());
+        }
+        if !(0.0..=2.0).contains(&esc.temperature) {
+            errs.push("escalation.temperature must be between 0 and 2".into());
+        }
+        if !(0.0..=1.0).contains(&esc.top_p) {
+            errs.push("escalation.top_p must be between 0 and 1".into());
+        }
+        if esc.max_tokens == 0 || esc.max_tokens > 131_072 {
+            errs.push("escalation.max_tokens must be between 1 and 131072".into());
+        }
+        if esc.history_cap > 32_768 {
+            errs.push("escalation.history_cap must be at most 32768".into());
+        }
+        if esc.forward_tools.iter().any(|t| t.trim() == "escalate_reasoning") {
+            errs.push("escalation.forward_tools must never include escalate_reasoning".into());
+        }
         errs
+    }
+}
+
+/// Model escalation to a stronger remote model (Muse Glimmer 1.5 on Richard's
+/// machine by default). Flows through the same OpenAI-compatible protocol as
+/// the local backend, but with its own endpoint, sampling, tool allowlist and
+/// timeouts. When `enabled` is false, Saccade behaves exactly as before.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EscalationConfig {
+    pub enabled: bool,
+    /// Display label used for source tags, logs and UI.
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    /// Environment variable holding the bearer token; read at request time.
+    /// An unset or empty variable means no Authorization header is sent.
+    pub api_key_env: String,
+    pub connect_timeout_ms: u64,
+    pub first_token_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// Sent as `top_k` when > 0; omitted when 0 or when the server rejects it.
+    pub top_k: u32,
+    pub reasoning_effort: String,
+    /// Where `reasoning_effort` goes: false = top-level field (default),
+    /// true = inside `chat_template_kwargs`.
+    pub reasoning_effort_in_template_kwargs: bool,
+    pub max_tokens: u32,
+    /// Token cap for prior conversation history sent to the escalated model.
+    pub history_cap: u32,
+    pub pin_session_date: bool,
+    pub sticky_after_escalation: bool,
+    /// Attach image payloads to escalated requests.
+    pub supports_vision: bool,
+    /// Tools the escalated model may call. Never includes escalate_reasoning.
+    pub forward_tools: Vec<String>,
+    /// Local FLM model used when Glimmer is unreachable; empty = no fallback.
+    pub fallback_local_model: String,
+}
+
+impl Default for EscalationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            label: "Glimmer 1.5".into(),
+            base_url: "http://richard-llm:8001/v1".into(),
+            model: "muse-glimmer-1.5".into(),
+            api_key_env: "SACCADE_ESCALATION_API_KEY".into(),
+            connect_timeout_ms: 2500,
+            first_token_timeout_ms: 30_000,
+            request_timeout_ms: 180_000,
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 64,
+            reasoning_effort: "high".into(),
+            reasoning_effort_in_template_kwargs: false,
+            max_tokens: 8192,
+            history_cap: 4096,
+            pin_session_date: true,
+            sticky_after_escalation: true,
+            supports_vision: false,
+            forward_tools: vec![
+                "sympy".into(),
+                "math".into(),
+                "calculator".into(),
+                "web_search".into(),
+                "read_webpage".into(),
+                "search_arxiv".into(),
+                "read_arxiv".into(),
+                "search_files".into(),
+                "read_text_file".into(),
+            ],
+            fallback_local_model: "qwen3.5-dflash2:9b".into(),
+        }
     }
 }
 
@@ -1135,6 +1255,64 @@ mod tests {
         assert_eq!(d.screenshot.max_pixels, 4_096_000);
         assert_eq!(d.screenshot.image_max_tokens, 1120);
         assert!(d.validate().is_empty(), "{:?}", d.validate());
+    }
+
+    #[test]
+    fn escalation_defaults_match_the_spec() {
+        let e = Config::default().escalation;
+        assert!(e.enabled);
+        assert_eq!(e.label, "Glimmer 1.5");
+        assert_eq!(e.base_url, "http://richard-llm:8001/v1");
+        assert_eq!(e.model, "muse-glimmer-1.5");
+        assert_eq!(e.api_key_env, "SACCADE_ESCALATION_API_KEY");
+        assert_eq!(e.connect_timeout_ms, 2500);
+        assert_eq!(e.first_token_timeout_ms, 30_000);
+        assert_eq!(e.request_timeout_ms, 180_000);
+        assert_eq!(e.temperature, 1.0);
+        assert_eq!(e.top_p, 0.95);
+        assert_eq!(e.top_k, 64);
+        assert_eq!(e.reasoning_effort, "high");
+        assert!(!e.reasoning_effort_in_template_kwargs);
+        assert_eq!(e.max_tokens, 8192);
+        assert_eq!(e.history_cap, 4096);
+        assert!(e.pin_session_date);
+        assert!(e.sticky_after_escalation);
+        assert!(!e.supports_vision);
+        assert_eq!(
+            e.forward_tools,
+            vec![
+                "sympy", "math", "calculator", "web_search", "read_webpage", "search_arxiv",
+                "read_arxiv", "search_files", "read_text_file"
+            ]
+        );
+        assert_eq!(e.fallback_local_model, "qwen3.5-dflash2:9b");
+        assert!(Config::default().validate().is_empty());
+    }
+
+    #[test]
+    fn old_config_without_escalation_gets_defaults_and_migrates_to_v11() {
+        let text2 = "version = 10\n[backend]\nmodel = \"nemotron3.5-bolt-dflash:e4b\"\n";
+        let mut parsed: Config = toml::from_str(text2).unwrap();
+        assert_eq!(parsed.escalation.label, "Glimmer 1.5");
+        assert!(parsed.escalation.enabled);
+        assert_eq!(parsed.escalation.forward_tools.len(), 9);
+        parsed.migrate();
+        assert_eq!(parsed.version, 11);
+        assert_eq!(parsed.version, CONFIG_VERSION);
+        // Existing fields survive the migration untouched.
+        assert_eq!(parsed.backend.model, "nemotron3.5-bolt-dflash:e4b");
+        assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());
+    }
+
+    #[test]
+    fn validate_rejects_escalate_reasoning_in_forward_tools() {
+        let mut cfg = Config::default();
+        cfg.escalation.forward_tools.push("escalate_reasoning".into());
+        assert!(cfg.validate().iter().any(|e| e.contains("escalate_reasoning")));
+        // Also rejects malformed escalation endpoints.
+        let mut bad = Config::default();
+        bad.escalation.base_url = "richard-llm:8001".into();
+        assert!(bad.validate().iter().any(|e| e.contains("escalation.base_url")));
     }
 
     #[test]
