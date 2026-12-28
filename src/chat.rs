@@ -66,8 +66,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Source tag for an escalated or fallback answer, e.g. "Glimmer 1.5" or
-    /// "qwen3.5-dflash2:9b fallback". None for an ordinary local answer.
+    /// Source tag for an escalated or fallback answer, e.g. a configured label or
+    /// the configured escalation label plus " fallback". None for an ordinary local answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Inline notice shown under the message (unreachable, vision disabled,

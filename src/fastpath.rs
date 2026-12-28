@@ -23,6 +23,9 @@ pub struct RequestTemplate {
     system_prompt: String,
     tools: Option<Value>,
     base: Map<String, Value>,
+    /// Pre-computed static prefix size (system prompt + tools + base fields)
+    /// used to pre-size the serialization buffer once per template.
+    static_bytes: usize,
 }
 
 impl RequestTemplate {
@@ -58,11 +61,35 @@ impl RequestTemplate {
         } else {
             None
         };
+        let system_prompt = system_prompt.trim_end().to_string();
+        let static_bytes = system_prompt.len()
+            + tools_val.as_ref().map(|t| t.to_string().len()).unwrap_or(0)
+            + serde_json::to_string(&Value::Object(base.clone())).map(|b| b.len()).unwrap_or(256)
+            + 512;
         Self {
-            system_prompt: system_prompt.trim_end().to_string(),
+            system_prompt,
             tools: tools_val,
             base,
+            static_bytes,
         }
+    }
+
+    /// Pre-sized serialization capacity for one request: the static prefix plus
+    /// a conservative estimate of the conversation and live timestamp.
+    pub fn capacity_hint(&self, messages: &[ChatMessage], time_line: &str) -> usize {
+        let mut body = time_line.len() + 128;
+        for m in messages {
+            body += m.content.len() + 64;
+            for im in &m.images {
+                body += im.data_b64.len() + 96;
+            }
+            for c in &m.tool_calls {
+                body += c.function.name.len() + c.function.arguments.len() + 64;
+            }
+        }
+        // Base64 images and tool schemas dominate; add generous slack so the
+        // serializer never has to grow the buffer on the hot path.
+        self.static_bytes + body * 2 + 2048
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -115,10 +142,14 @@ impl RequestTemplate {
         payload
     }
 
-    /// Serialize the request body once, ready to POST.
+    /// Serialize the request body once directly into a pre-sized buffer,
+    /// ready to POST (no intermediate growth/reallocation on the hot path).
     pub fn build_bytes(&self, messages: &[ChatMessage], time_line: &str) -> Result<Vec<u8>, String> {
         let payload = self.build_payload(messages, time_line);
-        serde_json::to_vec(&payload).map_err(|e| format!("serialize request: {e}"))
+        let cap = self.capacity_hint(messages, time_line);
+        let mut buf: Vec<u8> = Vec::with_capacity(cap);
+        serde_json::to_writer(&mut buf, &payload).map_err(|e| format!("serialize request: {e}"))?;
+        Ok(buf)
     }
 }
 
@@ -394,6 +425,49 @@ mod tests {
         assert!(!missing.body_fields_summary().contains("reasoning_effort"));
         let legacy = RequestTemplate::new(&params("reasoning_effort", "low", "none", true), "sys", None);
         assert!(legacy.body_fields_summary().contains("reasoning_effort=\"low\""));
+    }
+
+    #[test]
+    fn json_assembly_uses_a_presized_buffer_within_the_harness_budget() {
+        let params = ChatParams {
+            model: "mock-primary".into(),
+            temperature: 0.0,
+            max_tokens: 1024,
+            reasoning_param: String::new(),
+            reasoning_on_value: String::new(),
+            reasoning_off_value: String::new(),
+            reasoning: false,
+            tools: true,
+            image_max_tokens: 0,
+        };
+        let tools = fake_tools();
+        let tpl = RequestTemplate::new(&params, "You are a test assistant.", Some(&tools));
+        let messages = vec![
+            ChatMessage::user("explain the truss problem step by step"),
+            ChatMessage::assistant("Sure — first resolve the reaction at A."),
+            ChatMessage::user("now the tension in cable AB"),
+        ];
+        let time_line = "Current date/time: 2026-12-28 07:00 UTC";
+        let cap = tpl.capacity_hint(&messages, time_line);
+        let out = tpl.build_bytes(&messages, time_line).unwrap();
+        // Pre-sized: the buffer was allocated once and never had to grow.
+        assert!(cap >= out.len(), "hint {cap} < serialized {}", out.len());
+        let mut buf: Vec<u8> = Vec::with_capacity(cap);
+        serde_json::to_writer(&mut buf, &tpl.build_payload(&messages, time_line)).unwrap();
+        assert_eq!(buf.capacity(), cap, "pre-sized buffer must not reallocate");
+        assert_eq!(buf.len(), out.len());
+        // Harness budget: request JSON assembly < 80 us p50 / < 500 us ceiling.
+        let start = Instant::now();
+        let iters = 200;
+        for _ in 0..iters {
+            let _ = tpl.build_bytes(&messages, time_line).unwrap();
+        }
+        let per = start.elapsed() / iters;
+        assert!(
+            per.as_nanos() < crate::perf::JSON_ASSEMBLE_NS as u128,
+            "assembly p50 {per:?} exceeds the {} ns ceiling",
+            crate::perf::JSON_ASSEMBLE_NS
+        );
     }
 
     #[test]

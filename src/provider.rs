@@ -309,6 +309,8 @@ impl StreamState {
 pub struct Provider {
     client: reqwest::Client,
     base_url: String,
+    chat_url: String,
+    models_url: String,
     api_key: Option<String>,
 }
 
@@ -332,15 +334,46 @@ impl Provider {
             .no_proxy()
             .build()
             .map_err(|e| format!("HTTP client: {e}"))?;
+        let chat_url = format!("{}/chat/completions", trimmed);
+        let models_url = format!("{}/models", trimmed);
         Ok(Self {
             client,
             base_url: trimmed,
+            chat_url,
+            models_url,
+            api_key,
+        })
+    }
+
+    /// Build the primary client from the configured `primary` backend profile.
+    /// Any OpenAI-compatible HTTP endpoint is accepted; the URL is normalized
+    /// through the shared `config::*_url` helpers so a `/v1` base is never
+    /// double-prefixed. The HTTP pool is private to this role.
+    pub fn from_backend(cfg: &crate::config::BackendConfig, api_key: Option<String>) -> Result<Self, String> {
+        crate::ensure_tls_provider();
+        let chat_url = crate::config::primary_chat_url(cfg);
+        let models_url = crate::config::primary_models_url(cfg);
+        let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+        let client = crate::remote_health::build_primary_client(cfg.connect_timeout_ms);
+        Ok(Self {
+            client,
+            base_url,
+            chat_url,
+            models_url,
             api_key,
         })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn chat_url(&self) -> &str {
+        &self.chat_url
+    }
+
+    pub fn models_url(&self) -> &str {
+        &self.models_url
     }
 
     /// Warm the pooled localhost connection at startup (GET /models, errors
@@ -358,7 +391,7 @@ impl Provider {
 
     /// GET /models. Returns model identifiers in server order.
     pub async fn list_models(&self) -> Result<Vec<String>, String> {
-        let url = format!("{}/models", self.base_url);
+        let url = self.models_url.clone();
         let resp = self
             .auth(self.client.get(&url))
             .send()
@@ -424,7 +457,7 @@ impl Provider {
         body: Vec<u8>,
         sent: Arc<std::sync::OnceLock<std::time::Instant>>,
     ) -> Result<reqwest::Response, String> {
-        let url = format!("{}/chat/completions", self.base_url);
+        let url = self.chat_url.clone();
         let mut pending = Some(body);
         let stream = futures_util::stream::once(async move {
             let bytes = pending.take().unwrap_or_default();
@@ -583,7 +616,7 @@ fn http_error_message(status: u16, body: &str) -> String {
 fn friendly_transport_error(err: &reqwest::Error, base_url: &str) -> String {
     if err.is_connect() || err.is_timeout() {
         format!(
-            "Local backend not reachable at {base_url}. Start FastFlowLM (or fix the endpoint in Settings) and retry."
+            "Backend not reachable at {base_url}. Check the configured endpoint in Settings and retry."
         )
     } else {
         format!("Backend request failed: {err}")
@@ -833,7 +866,7 @@ mod tests {
 
     #[test]
     fn rejects_non_local_endpoints() {
-        assert!(Provider::new("https://api.openai.com/v1", None).is_err());
+        assert!(Provider::new("https://api.example.com/v1", None).is_err());
         assert!(Provider::new("http://127.0.0.1:52625/v1", None).is_ok());
         assert!(Provider::new("http://localhost:52625/v1/", None).is_ok());
     }

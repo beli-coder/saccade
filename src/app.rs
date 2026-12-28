@@ -18,6 +18,10 @@ use crate::attachments;
 use crate::chat::{ChatMessage, Conversation, ImageAttachment, Role, ToolCall, VisionModel};
 use crate::config::{self, Config, ScreenshotFormat, ThemeMode};
 use crate::escalation::{self, EscErrorKind, EscEvent, EscalationClient, EscalationIntercept, FallbackChoice};
+use crate::decision::{self, GateAction, GateReport, ProbeCache, ToolTier};
+use crate::remote_health::{self, BreakerUiState, DispatchPermit, EscalationBreaker, ProbeStop};
+use crate::perf::{TurnPath, TurnTiming};
+use crate::tool_tiers::{self, ToolTiers};
 use crate::logging;
 use crate::platform::{Capture, HotkeyKind, PlatformEvent};
 use crate::platform::win;
@@ -63,8 +67,14 @@ enum UiEvent {
     /// FastFlowLM could not start: the message includes the actual FLM error
     /// output (shown in red in the header, not just the faint status line).
     BackendError(String),
-    /// One event from an escalated (Glimmer) streaming request.
+    /// One event from an escalated streaming request.
     Escalation { generation: u64, ev: EscEvent },
+    /// Decision-gate outcome for a freshly sent turn.
+    Decision {
+        generation: u64,
+        report: GateReport,
+        cache: ProbeCache,
+    },
 }
 
 /// Arguments recorded next to the instance file / used when restarting.
@@ -469,9 +479,11 @@ struct LocalRoute {
     max_tokens_override: Option<u32>,
     /// Source tag shown on the assistant message (fallback only).
     tag: Option<String>,
-    /// True for the local fallback after an unreachable escalated model:
-    /// `escalate_reasoning` is stripped from its tools.
-    is_fallback: bool,
+    /// Primary tool tier for this turn (pre-cached schema blob).
+    tier: ToolTier,
+    /// Strip the escalation escape hatch from the tool set (breaker-open
+    /// bypass and offline fallbacks must not bounce back to a down endpoint).
+    suppress_escalate_tool: bool,
     /// Inline notice attached to the assistant placeholder.
     notice: Option<String>,
 }
@@ -575,7 +587,7 @@ struct SaccadeApp {
     /// beside FLM's reported usage when the response finishes.
     request_estimate: Option<crate::chat::SectionEstimate>,
     request_body_bytes: usize,
-    /// Current turn's backend: local FLM or the escalated Glimmer model.
+    /// Current turn's backend: the primary backend or the escalation backend.
     route: Route,
     /// Interactions so far with the current user turn's max-1 auto escalation.
     escalation_attempted: bool,
@@ -586,9 +598,23 @@ struct SaccadeApp {
     /// One-time retry overrides (higher max_tokens / lower effort).
     escalation_overrides: Option<EscalationOverrides>,
     /// Cached escalated HTTP client keyed by base URL.
-    escalation_client: Option<(String, Arc<EscalationClient>)>,
     /// Timing for the escalated request in flight.
     escalation_turn: Option<EscalationTurnInfo>,
+    /// Whether the in-flight escalation attempt is the single half-open probe.
+    escalation_is_probe: bool,
+    /// Set by "Retry on <escalation>": the next attempt bypasses an open cooldown.
+    escalation_manual_probe: bool,
+    /// Last decision-gate probe report (readiness cache owned by the UI thread).
+    decision_cache: ProbeCache,
+    /// Cached per-tier tool blobs, rebuilt on config/mode change.
+    tool_tiers_cache: Option<(String, Arc<ToolTiers>)>,
+    /// Escalation breaker + background probe task, keyed by endpoint config.
+    breaker: Option<(String, Arc<EscalationBreaker>, ProbeStop)>,
+    breaker_ui_rx: Option<tokio::sync::watch::Receiver<BreakerUiState>>,
+    /// Tier upgrades used in the current user turn.
+    tier_upgrades_used: u32,
+    /// Escalations used in the current user turn.
+    escalations_used: u32,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
@@ -596,6 +622,39 @@ fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
         ThemeMode::Dark => ctx.set_theme(egui::ThemePreference::Dark),
         ThemeMode::Light => ctx.set_theme(egui::ThemePreference::Light),
         ThemeMode::System => ctx.set_theme(egui::ThemePreference::System),
+    }
+}
+
+/// Map an escalation error class onto a breaker `FailReason`. Client-side 4xx
+/// rejections do not trip the breaker (the endpoint is obviously reachable).
+fn kind_to_fail_reason(kind: EscErrorKind) -> Option<remote_health::FailReason> {
+    use remote_health::FailReason as F;
+    match kind {
+        EscErrorKind::Unreachable => Some(F::ConnectRefused),
+        EscErrorKind::Http5xx => Some(F::Http5xx(500)),
+        EscErrorKind::Http4xx => None,
+        EscErrorKind::FirstTokenTimeout => Some(F::FirstTokenTimeout),
+        EscErrorKind::RequestTimeout => Some(F::StreamIdleTimeout),
+        EscErrorKind::StreamIdleTimeout => Some(F::StreamIdleTimeout),
+        EscErrorKind::StreamError => Some(F::StreamIdleTimeout),
+    }
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Edit an `Option<String>` with an empty value meaning `None`.
+fn opt_text(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str) {
+    let mut s = value.clone().unwrap_or_default();
+    if ui
+        .add(egui::TextEdit::singleline(&mut s).hint_text(hint))
+        .changed()
+    {
+        *value = if s.is_empty() { None } else { Some(s) };
     }
 }
 
@@ -648,7 +707,7 @@ impl SaccadeApp {
         }
         let api_key = secrets::get(API_KEY_SECRET);
         let mut cfg = config;
-        cfg.backend.api_key = api_key.clone();
+        cfg.backends.primary.api_key = api_key.clone();
         apply_theme(ctx, cfg.ui.theme);
 
         let mut status = None;
@@ -733,8 +792,15 @@ impl SaccadeApp {
             fallback_attempted: false,
             escalation_partial: false,
             escalation_overrides: None,
-            escalation_client: None,
             escalation_turn: None,
+            escalation_is_probe: false,
+            escalation_manual_probe: false,
+            decision_cache: ProbeCache::default(),
+            tool_tiers_cache: None,
+            breaker: None,
+            breaker_ui_rx: None,
+            tier_upgrades_used: 0,
+            escalations_used: 0,
         };
         // A fresh conversation is restored only if the user asks (History).
         app.status = app.status.take();
@@ -748,8 +814,178 @@ impl SaccadeApp {
             });
         }
         app.refresh_models(ctx);
+        // Start the escalation breaker's background probe (if enabled) so the
+        // header pill and the cached address are ready before the first hop.
+        let _ = app.escalation_breaker();
         app.start_update_check(ctx, false);
         app
+    }
+
+    /// Cached pre-serialized tool tiers for the current config/mode. Rebuilt
+    /// atomically only when the tier config, tools toggle, research mode or
+    /// escalation availability changes.
+    fn tool_tiers(&mut self) -> Arc<ToolTiers> {
+        let tools_enabled = self.config.tools.enabled;
+        let esc_avail = self.config.backends.escalation.enabled;
+        let key = format!(
+            "{:?}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
+            self.config.routing.tool_tiers,
+            tools_enabled,
+            self.config.research.mode,
+            esc_avail,
+            self.config.routing.max_tier_upgrades_per_turn,
+        );
+        if let Some((k, t)) = &self.tool_tiers_cache {
+            if *k == key {
+                return Arc::clone(t);
+            }
+        }
+        let mut all = Vec::new();
+        if tools_enabled {
+            all.extend(tools::specs_for(&self.config.tools));
+            if self.config.research.mode != config::SearchMode::Offline {
+                all.extend(crate::research::specs());
+            }
+        }
+        let t = Arc::new(ToolTiers::build(
+            &self.config.routing,
+            &all,
+            tools_enabled,
+            esc_avail,
+        ));
+        self.tool_tiers_cache = Some((key, Arc::clone(&t)));
+        t
+    }
+
+    /// Escalation circuit breaker + background recovery probe. Rebuilt when
+    /// the escalation endpoint or breaker settings change; disabled escalation
+    /// returns None (no probe task runs).
+    fn escalation_breaker(&mut self) -> Option<Arc<EscalationBreaker>> {
+        let esc = self.config.backends.escalation.clone();
+        if !esc.enabled {
+            if let Some((_, _, stop)) = self.breaker.take() {
+                stop.stop();
+            }
+            return None;
+        }
+        let host = escalation::host_of(&esc.base_url);
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{:?}\u{1f}{}",
+            esc.base_url, esc.chat_path, self.config.routing.breaker, esc.connect_timeout_ms
+        );
+        if let Some((k, b, _)) = &self.breaker {
+            if *k == key {
+                return Some(Arc::clone(b));
+            }
+        }
+        if let Some((_, _, stop)) = self.breaker.take() {
+            stop.stop();
+        }
+        let chat_url = config::escalation_chat_url(&esc);
+        let resolved = remote_health::resolve_host(&chat_url);
+        let b = EscalationBreaker::new(
+            self.config.routing.breaker.clone(),
+            host,
+            resolved,
+            esc.connect_timeout_ms,
+        );
+        self.breaker_ui_rx = Some(b.subscribe());
+        let stop = ProbeStop::new();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let models_url = config::escalation_models_url(&esc);
+        let pb = Arc::clone(&b);
+        let stop2 = stop.clone();
+        let interval = self.config.routing.breaker.probe_interval_ms;
+        let timeout = self.config.routing.breaker.probe_timeout_ms;
+        self.rt.spawn(async move {
+            remote_health::spawn_escalation_probe(pb, models_url, interval, timeout, stop2, wake).await;
+        });
+        self.breaker = Some((key, Arc::clone(&b), stop));
+        Some(b)
+    }
+
+    /// Latest breaker state for the header pill (if escalation is enabled).
+    fn breaker_state(&self) -> Option<BreakerUiState> {
+        if !self.config.backends.escalation.enabled {
+            return Some(BreakerUiState::Disabled);
+        }
+        self.breaker_ui_rx.as_ref().map(|rx| rx.borrow().clone())
+    }
+
+    /// Run the pre-routing decision gate off the UI thread.
+    fn start_decision_gate(
+        &mut self,
+        ctx: &egui::Context,
+        dec: config::DecisionConfig,
+        esc: config::EscalationConfig,
+    ) {
+        let generation = self.stream_generation;
+        let mut cache = self.decision_cache.clone();
+        let messages = self.conv.messages.clone();
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        self.busy = true;
+        self.status = Some("Routing…".into());
+        self.rt.spawn(async move {
+            let report = decision::run_gate(&dec, &esc, &mut cache, &messages, false).await;
+            let _ = tx.send(UiEvent::Decision { generation, report, cache });
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Act on the decision gate's answer: escalate, stay primary, or degrade to
+    /// primary with the full tier while keeping the escalation tool attached.
+    fn handle_decision(
+        &mut self,
+        generation: u64,
+        report: GateReport,
+        cache: ProbeCache,
+        ctx: &egui::Context,
+    ) {
+        if generation != self.stream_generation {
+            return;
+        }
+        self.decision_cache = cache;
+        logging::info(&decision::log_gate(&report));
+        let tier = report.result.tool_tier.unwrap_or(ToolTier::Full);
+        match report.action {
+            GateAction::Escalate => {
+                if let Some(effort) = report.result.initial_effort.clone() {
+                    if self.config.backends.escalation.pin_effort_per_session {
+                        self.conv.escalation.pinned_reasoning_effort = Some(effort);
+                    }
+                }
+                let prob = report
+                    .result
+                    .needs_escalation
+                    .map(|p| format!("p={p:.2}"))
+                    .unwrap_or_else(|| "p=-".into());
+                self.begin_escalation("decision_gate", &prob);
+                self.start_request(ctx);
+            }
+            GateAction::Primary => {
+                self.route = Route::Local(LocalRoute {
+                    tier,
+                    ..LocalRoute::normal()
+                });
+                self.start_request(ctx);
+            }
+            GateAction::BreakerSkip => {
+                self.route = Route::Local(LocalRoute {
+                    tier: ToolTier::Full,
+                    suppress_escalate_tool: true,
+                    ..LocalRoute::normal()
+                });
+                self.start_request(ctx);
+            }
+            GateAction::DegradeFull => {
+                self.route = Route::Local(LocalRoute {
+                    tier: ToolTier::Full,
+                    ..LocalRoute::normal()
+                });
+                self.start_request(ctx);
+            }
+        }
     }
 
     /// Make sure FastFlowLM is running with the configured model loaded: if the
@@ -757,10 +993,10 @@ impl SaccadeApp {
     /// <model>` hidden in the background and wait (up to 2 minutes) for it. Runs
     /// on its own thread so startup and hotkeys are never blocked.
     fn start_flm_backend(&self, ctx: &egui::Context) {
-        if !self.config.backend.auto_start {
+        if !self.config.backends.primary.auto_start {
             return;
         }
-        self.launch_flm_backend(self.config.backend.clone(), false, ctx);
+        self.launch_flm_backend(self.config.backends.primary.clone(), false, ctx);
     }
 
     /// Manual Start / Restart (header button and Settings buttons): works
@@ -876,14 +1112,25 @@ impl SaccadeApp {
     /// HTTP client for the configured backend, reused across turns so a send
     /// does not pay client (and TLS) construction or DPAPI lookup every time.
     fn provider(&mut self) -> Result<Arc<Provider>, String> {
-        if let Some((url, p)) = &self.provider {
-            if url == &self.config.backend.base_url {
+        let b = &self.config.backends.primary;
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            b.base_url, b.chat_path, b.models_path, b.model,
+            b.api_key_env.clone().unwrap_or_default(), b.connect_timeout_ms
+        );
+        if let Some((k, p)) = &self.provider {
+            if *k == key {
                 return Ok(Arc::clone(p));
             }
         }
-        let api_key = secrets::get(API_KEY_SECRET);
-        let p = Arc::new(Provider::new(&self.config.backend.base_url, api_key)?);
-        self.provider = Some((self.config.backend.base_url.clone(), Arc::clone(&p)));
+        // The DPAPI-stored key is the legacy local-endpoint secret; it is only
+        // used when the profile does not name an environment variable.
+        let mut primary = self.config.backends.primary.clone();
+        if primary.api_key_env.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            primary.api_key = primary.api_key.clone().or_else(|| secrets::get(API_KEY_SECRET));
+        }
+        let p = Arc::new(Provider::from_backend(&primary, primary.resolve_api_key())?);
+        self.provider = Some((key, Arc::clone(&p)));
         Ok(p)
     }
 
@@ -933,6 +1180,9 @@ impl SaccadeApp {
                     if generation == self.stream_generation {
                         self.handle_escalation(ev, ctx);
                     }
+                }
+                UiEvent::Decision { generation, report, cache } => {
+                    self.handle_decision(generation, report, cache, ctx);
                 }
                 UiEvent::Models(result) => {
                     self.models_loading = false;
@@ -1165,7 +1415,7 @@ impl SaccadeApp {
                     finish_reason.as_deref().unwrap_or("-"),
                     completion_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
                     prompt_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    self.config.backend.max_tokens,
+                    self.config.backends.primary.max_tokens,
                     tool_calls.len(),
                 ));
                 if let Some(u) = &usage {
@@ -1177,7 +1427,7 @@ impl SaccadeApp {
                         "response usage: {} finish_reason={} max_tokens={} body_bytes={} prompt_est={} prompt_tokens_reported={} delta={}",
                         u.log_line(),
                         finish_reason.as_deref().unwrap_or("-"),
-                        self.config.backend.max_tokens,
+                        self.config.backends.primary.max_tokens,
                         self.request_body_bytes,
                         est.as_ref().map(|e| e.total_est_tokens).unwrap_or(0),
                         reported_prompt.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
@@ -1229,15 +1479,20 @@ impl SaccadeApp {
                             .map(|m| m.content.clone())
                             .unwrap_or_default();
                         if !content.trim().is_empty() {
-                            let mut specs = tools::specs_for(&self.config.tools);
-                            if self.config.research.mode != config::SearchMode::Offline {
-                                specs.extend(crate::research::specs());
-                            }
-                            if self.config.escalation.enabled
-                                && matches!(self.route, Route::Local(ref lr) if !lr.is_fallback)
-                            {
-                                specs.push(escalation::tool_spec());
-                            }
+                            let tier_arg = match &self.route {
+                                Route::Local(lr) => Some((
+                                    lr.tier,
+                                    !lr.suppress_escalate_tool
+                                        && self.config.backends.escalation.enabled,
+                                )),
+                                Route::Escalated => None,
+                            };
+                            let specs: Vec<Value> = match tier_arg {
+                                Some((tier, inc)) => {
+                                    self.tool_tiers().specs_for_turn(tier, inc).as_ref().clone()
+                                }
+                                None => Vec::new(),
+                            };
                             if let Some(call) =
                                 crate::fastpath::recover_text_tool_call(&content, &specs)
                             {
@@ -1250,13 +1505,62 @@ impl SaccadeApp {
                         }
                     }
                 }
+                // Tier upgrade: the primary model asked for a wider tool set.
+                // The call is consumed (never dispatched); the turn re-runs
+                // with the pre-built wider blob, capped per user turn.
+                if let Some((want, why)) = tool_tiers::intercept_request_more_tools(&mut tool_calls) {
+                    let cur_tier = match &self.route {
+                        Route::Local(lr) => Some(lr.tier),
+                        Route::Escalated => None,
+                    };
+                    if let Some(cur) = cur_tier {
+                        let max_up = self.config.routing.max_tier_upgrades_per_turn;
+                        let tiers = self.tool_tiers();
+                        if ToolTiers::is_upgrade(cur, want) && self.tier_upgrades_used < max_up {
+                            if let Some(i) = idx {
+                                if i + 1 == self.conv.messages.len() {
+                                    self.conv.messages.pop();
+                                } else if let Some(m) = self.conv.messages.get_mut(i) {
+                                    m.content.clear();
+                                    m.reasoning = None;
+                                    m.tool_calls.clear();
+                                    m.notice = None;
+                                }
+                            }
+                            self.stream_msg = None;
+                            self.stream_abort = None;
+                            self.tool_turn = None;
+                            self.tier_upgrades_used += 1;
+                            logging::info(&format!(
+                                "tier upgrade: from={} to={} used={} max={} reason={}",
+                                cur.as_str(),
+                                want.as_str(),
+                                self.tier_upgrades_used,
+                                max_up,
+                                if why.is_empty() { "-" } else { why.as_str() }
+                            ));
+                            if let Route::Local(lr) = &mut self.route {
+                                lr.tier = want;
+                            }
+                            self.start_request(ctx);
+                            return;
+                        }
+                        logging::info(&format!(
+                            "tier upgrade ignored: from={} to={} used={} max={}",
+                            cur.as_str(),
+                            want.as_str(),
+                            self.tier_upgrades_used,
+                            max_up
+                        ));
+                    }
+                }
                 // Escalation interception happens before normal tool dispatch:
                 // no synthetic `tool` result goes back to the front-end model.
-                let on_local_front_end = matches!(self.route, Route::Local(ref lr) if !lr.is_fallback);
+                let on_local_front_end = matches!(self.route, Route::Local(ref lr) if !lr.suppress_escalate_tool);
                 match escalation::intercept_escalation_call(
                     &mut tool_calls,
                     on_local_front_end,
-                    self.config.escalation.enabled,
+                    self.config.backends.escalation.enabled,
                     self.escalation_attempted,
                 ) {
                     EscalationIntercept::Trigger(reason) => {
@@ -1376,13 +1680,48 @@ impl SaccadeApp {
                 total_ms,
             } => {
                 let idx = self.stream_msg.take();
+                // Reversible routing: the escalated model can hand the turn back
+                // to the primary backend. Clear sticky/pinned state and re-ask
+                // the raw user turn on primary.
+                if self.config.backends.escalation.supports_return_to_primary_tool {
+                    if let escalation::ReturnIntercept::Return(reason) =
+                        escalation::intercept_return_call(&mut tool_calls, true, true)
+                    {
+                        if let Some(i) = idx {
+                            if i + 1 == self.conv.messages.len() {
+                                self.conv.messages.pop();
+                            } else if let Some(m) = self.conv.messages.get_mut(i) {
+                                m.content.clear();
+                                m.reasoning = None;
+                                m.tool_calls.clear();
+                                m.notice = None;
+                                m.source = None;
+                            }
+                        }
+                        self.stream_msg = None;
+                        self.stream_abort = None;
+                        self.tool_turn = None;
+                        self.escalation_turn = None;
+                        self.escalation_partial = false;
+                        escalation::reset_session(&mut self.conv.escalation);
+                        self.escalations_used = self.config.routing.max_escalations_per_turn.max(1);
+                        self.escalation_attempted = true;
+                        if let Some(b) = self.escalation_breaker() {
+                            b.record_success(ttft_ms.unwrap_or(total_ms).min(u32::MAX as f64) as u32);
+                        }
+                        logging::info(&escalation::log_trigger("return_to_primary", &reason, false));
+                        self.route = Route::Local(LocalRoute::normal());
+                        self.start_request(ctx);
+                        return;
+                    }
+                }
                 // The escalate tool never runs on an escalated or fallback
                 // turn: drop any stray call without re-escalating.
                 if !tool_calls.is_empty() {
                     let _ = escalation::intercept_escalation_call(
                         &mut tool_calls,
                         false,
-                        self.config.escalation.enabled,
+                        self.config.backends.escalation.enabled,
                         true,
                     );
                 }
@@ -1405,6 +1744,7 @@ impl SaccadeApp {
                     }
                 }
                 self.stream_abort = None;
+                let esc_label = config::escalation_label(&self.config.backends.escalation);
                 logging::info(&escalation::log_finish(
                     finish_reason.as_deref().unwrap_or("stop"),
                     ttft_ms.unwrap_or(0.0),
@@ -1414,8 +1754,15 @@ impl SaccadeApp {
                     completion_tokens,
                     tool_calls.len(),
                     "none",
+                    "none",
+                    &esc_label,
                 ));
                 self.escalation_turn = None;
+                self.escalation_partial = false;
+                if let Some(b) = self.escalation_breaker() {
+                    b.record_success(ttft_ms.unwrap_or(total_ms).min(u32::MAX as f64) as u32);
+                }
+                self.escalation_is_probe = false;
                 if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
                     self.status = Some(format!(
                         "{} · prompt {p} tok · answer {c} tok",
@@ -1448,27 +1795,35 @@ impl SaccadeApp {
     }
 
     /// Handle a failed escalated request: classify, log `escalation finish`,
-    /// fall back to local when allowed, otherwise keep the turn retryable.
+    /// record the breaker failure, and resolve offline strictly to the primary
+    /// backend (`stay_on_primary`) or an explicit notice + Retry (`error_only`).
+    /// Mid-stream failures keep the partial text and never auto-restart.
     fn handle_escalation_failure(&mut self, kind: EscErrorKind, message: String, ctx: &egui::Context) {
-        let cfg = self.config.escalation.clone();
+        let cfg = self.config.backends.escalation.clone();
+        let esc_label = config::escalation_label(&cfg);
+        let primary_label = config::backend_label(&self.config.backends.primary);
         let had_partial = self.escalation_partial
             || self
                 .stream_msg
                 .and_then(|i| self.conv.messages.get(i))
                 .map(|m| !m.content.trim().is_empty() || m.reasoning.is_some())
                 .unwrap_or(false);
-        let decision = escalation::choose_fallback(&cfg, kind, self.fallback_attempted, had_partial);
-        let fallback_label = if matches!(decision, FallbackChoice::Local(_)) {
-            "local_qwen"
-        } else {
-            "none"
-        };
         let elapsed = self
             .escalation_turn
             .take()
             .map(|t| t.started.elapsed().as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
         let kind_name = escalation::error_kind_label(kind);
+        let fail_reason = kind_to_fail_reason(kind);
+        if let Some(b) = self.escalation_breaker() {
+            if let Some(fr) = fail_reason {
+                b.record_failure(fr, self.escalation_is_probe);
+            }
+        }
+        self.escalation_is_probe = false;
+        let mode = self.config.routing.offline_fallback_mode;
+        let decision = escalation::choose_fallback(mode, kind, self.fallback_attempted, had_partial);
+        let fallback_token = if matches!(decision, FallbackChoice::Primary) { "primary" } else { "none" };
         logging::info(&escalation::log_finish(
             &kind_name,
             0.0,
@@ -1477,45 +1832,65 @@ impl SaccadeApp {
             None,
             None,
             0,
-            fallback_label,
+            fallback_token,
+            &kind_name,
+            fallback_token,
         ));
         logging::warn(&format!("escalation error: kind={kind_name} message={message}"));
-        let notice = escalation::failure_notice(kind);
-        self.status = Some(notice.to_string());
+        let notice = escalation::failure_notice(&esc_label, kind);
+        self.status = Some(notice.clone());
         let idx = self.stream_msg.take();
         let placeholder_empty = idx
             .and_then(|i| self.conv.messages.get(i))
             .map(|m| m.content.trim().is_empty() && m.tool_calls.is_empty() && m.reasoning.is_none())
             .unwrap_or(true);
         match decision {
-            FallbackChoice::Local(model) => {
-                // Drop the empty placeholder; the local fallback re-asks the
-                // raw turn on the fallback model with thinking enabled.
+            FallbackChoice::Primary => {
+                let failover_started = Instant::now();
+                logging::info(&escalation::log_offline(
+                    &kind_name,
+                    false,
+                    elapsed,
+                    mode.as_str(),
+                ));
+                // Drop the empty placeholder; the primary backend re-asks the
+                // raw turn with the full tier and no escalation tool.
                 if idx.is_some() && placeholder_empty {
                     self.conv.messages.pop();
                 }
                 // A model that could not be reached does not pin the chat in
-                // sticky mode; Back to Local semantics for the session flags.
+                // sticky mode.
                 self.conv.escalation.sticky = false;
                 self.fallback_attempted = true;
-                self.route = Route::Local(LocalRoute {
-                    model_override: Some(model.clone()),
-                    force_think: true,
-                    max_tokens_override: Some(4096.max(self.config.backend.max_tokens)),
-                    tag: Some(format!("{model} fallback")),
-                    is_fallback: true,
-                    notice: Some(format!("Glimmer unreachable — used local {model}.")),
-                });
                 self.escalation_partial = false;
+                self.route = Route::Local(LocalRoute {
+                    tag: Some(format!("{primary_label} offline")),
+                    tier: ToolTier::Full,
+                    suppress_escalate_tool: true,
+                    notice: Some(escalation::offline_notice(&esc_label, &kind_name, &primary_label)),
+                    ..LocalRoute::normal()
+                });
                 self.start_request(ctx);
+                let ms = failover_started.elapsed().as_secs_f64() * 1000.0;
+                if ms > 50.0 {
+                    logging::warn(&format!("offline failover dispatch took {ms:.0} ms"));
+                }
             }
             FallbackChoice::None => {
+                logging::info(&escalation::log_offline(
+                    &kind_name,
+                    false,
+                    elapsed,
+                    mode.as_str(),
+                ));
                 if let Some(i) = idx {
                     if let Some(m) = self.conv.messages.get_mut(i) {
                         if had_partial {
-                            m.notice = Some(notice.to_string());
+                            m.notice =
+                                Some(escalation::stream_interrupted_notice(&esc_label, &kind_name));
+                            m.retryable = true;
                         } else {
-                            m.notice = Some(format!("{notice} — press Retry on Glimmer"));
+                            m.notice = Some(format!("{notice} — press Retry on {esc_label}"));
                             m.retryable = true;
                         }
                     }
@@ -1526,6 +1901,32 @@ impl SaccadeApp {
                 self.save_conversation();
             }
         }
+    }
+
+    /// `error_only` with the breaker open: no request was sent at all. Show the
+    /// explicit notice on a retryable placeholder.
+    fn fail_escalated_without_output(
+        &mut self,
+        cfg: &config::EscalationConfig,
+        _primary_label: &str,
+        reason: &str,
+        ctx: &egui::Context,
+    ) {
+        let esc_label = config::escalation_label(cfg);
+        let notice = escalation::failure_notice(&esc_label, EscErrorKind::Unreachable);
+        let idx = self.conv.push(ChatMessage::assistant(""));
+        {
+            let m = &mut self.conv.messages[idx];
+            m.source = Some(esc_label.clone());
+            m.notice = Some(format!("{notice} — press Retry on {esc_label}"));
+            m.retryable = true;
+        }
+        self.status = Some(notice);
+        self.error = Some(format!("{esc_label} offline ({reason})"));
+        self.busy = false;
+        self.note_activity();
+        self.save_conversation();
+        ctx.request_repaint();
     }
 
     // ----------------------------------------------------------------- window
@@ -1748,20 +2149,17 @@ impl SaccadeApp {
         // The next chat after a long pause starts a new conversation, while
         // still sending what was just typed or attached.
         self.maybe_new_chat_after_idle(ctx);
-        // A new user turn: reset per-turn escalation guards and choose the
-        // route (sticky chats go straight to the escalated model).
+        // A new user turn: reset per-turn guards and choose the route.
         self.escalation_attempted = false;
         self.fallback_attempted = false;
         self.escalation_partial = false;
         self.escalation_overrides = None;
         self.escalation_turn = None;
-        if escalation::next_turn_route(&self.conv.escalation, &self.config.escalation)
-            == escalation::TurnRoute::Escalated
-        {
-            self.begin_escalation("auto", "sticky");
-        } else {
-            self.route = Route::Local(LocalRoute::normal());
-        }
+        self.escalation_is_probe = false;
+        self.escalation_manual_probe = false;
+        self.tier_upgrades_used = 0;
+        self.escalations_used = 0;
+        self.route = Route::Local(LocalRoute::normal());
         self.last_activity = Instant::now();
         if self.send_started.is_none() {
             self.send_started = Some(Instant::now());
@@ -1777,6 +2175,45 @@ impl SaccadeApp {
         self.pending_type = None;
         self.conv.push_user(&text, images);
         self.busy = true;
+        self.route_new_turn(ctx);
+    }
+
+    /// Pick the route for a freshly pushed user turn: sticky escalation, the
+    /// decision gate (async), or plain primary with the full tool tier.
+    fn route_new_turn(&mut self, ctx: &egui::Context) {
+        let esc = self.config.backends.escalation.clone();
+        let dec = self.config.routing.decision.clone();
+        if !esc.enabled {
+            self.route = Route::Local(LocalRoute::normal());
+            self.start_request(ctx);
+            return;
+        }
+        if escalation::next_turn_route(&self.conv.escalation, &esc) == escalation::TurnRoute::Escalated {
+            self.begin_escalation("auto", "sticky");
+            self.start_request(ctx);
+            return;
+        }
+        let breaker_open = self.escalation_breaker().map(|b| b.is_open()).unwrap_or(false);
+        if dec.enabled {
+            if breaker_open {
+                // Gate skipped: breaker is open, dispatch straight to primary.
+                logging::info(&format!(
+                    "decision gate: model={} latency_ms=0 needs_escalation=- tool_tier=full full_prob=- initial_effort=none images=0 action=breaker_skip err=none",
+                    config::decision_label(&dec)
+                ));
+                self.route = Route::Local(LocalRoute {
+                    tier: ToolTier::Full,
+                    suppress_escalate_tool: true,
+                    ..LocalRoute::normal()
+                });
+                self.start_request(ctx);
+            } else {
+                self.start_decision_gate(ctx, dec, esc);
+            }
+            return;
+        }
+        // No gate: classic front end with the escalation escape hatch attached.
+        self.route = Route::Local(LocalRoute::normal());
         self.start_request(ctx);
     }
 
@@ -1791,19 +2228,71 @@ impl SaccadeApp {
     /// Start an escalated request for the current conversation. Returns nothing;
     /// failures are handled by `handle_escalation` events or immediate fallback.
     fn start_escalated_request(&mut self, ctx: &egui::Context) {
-        let cfg = self.config.escalation.clone();
+        let cfg = self.config.backends.escalation.clone();
+        let primary_label = config::backend_label(&self.config.backends.primary);
         if !cfg.enabled {
             self.route = Route::Local(LocalRoute::normal());
             self.start_local_request(ctx);
             return;
         }
-        let client = match self.escalation_client() {
-            Ok(c) => c,
-            Err(e) => {
-                self.handle_escalation_failure(EscErrorKind::Unreachable, e, ctx);
+        let esc_label = config::escalation_label(&cfg);
+        let manual = self.escalation_manual_probe;
+        self.escalation_manual_probe = false;
+        let breaker = self.escalation_breaker();
+        let client_pool = match breaker.as_ref().map(|b| b.acquire(manual)) {
+            Some(DispatchPermit::FastFallback { reason }) => {
+                // Circuit open: skip the remote client entirely. A manual Retry
+                // always proceeds (acquire(true) never returns FastFallback).
+                let reason_t = reason.log_token();
+                logging::info(&escalation::log_offline(
+                    &reason_t,
+                    true,
+                    0.0,
+                    self.config.routing.offline_fallback_mode.as_str(),
+                ));
+                if self.config.routing.offline_fallback_mode == config::OfflineMode::StayOnPrimary {
+                    self.conv.escalation.sticky = false;
+                    self.fallback_attempted = true;
+                    self.escalation_is_probe = false;
+                    self.route = Route::Local(LocalRoute {
+                        tag: Some(format!("{primary_label} offline")),
+                        tier: ToolTier::Full,
+                        suppress_escalate_tool: true,
+                        notice: Some(escalation::offline_notice(&esc_label, &reason_t, &primary_label)),
+                        ..LocalRoute::normal()
+                    });
+                    self.start_local_request(ctx);
+                } else {
+                    self.escalation_is_probe = false;
+                    self.fail_escalated_without_output(
+                        &cfg,
+                        &primary_label,
+                        "breaker_open",
+                        ctx,
+                    );
+                }
                 return;
             }
+            Some(DispatchPermit::Proceed { is_probe, client }) => {
+                self.escalation_is_probe = is_probe;
+                Some(client)
+            }
+            None => {
+                self.escalation_is_probe = false;
+                None
+            }
         };
+        let api_key = escalation::resolve_api_key(&cfg);
+        let client = Arc::new(match client_pool {
+            Some(c) => EscalationClient::with_client(&cfg, api_key, c),
+            None => match EscalationClient::new(&cfg, api_key) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.handle_escalation_failure(EscErrorKind::Unreachable, e, ctx);
+                    return;
+                }
+            },
+        });
         // Pin the session date and reasoning effort once (stable prefix cache).
         let today = escalation::today_date();
         let effort_override = self
@@ -1836,6 +2325,7 @@ impl SaccadeApp {
             tools_enabled,
             self.config.research.mode,
         );
+        let t_esc_build = Instant::now();
         let vision = VisionModel::for_model(&cfg.model, self.config.screenshot.image_max_tokens);
         let pl = escalation::build_payload(
             &cfg,
@@ -1873,18 +2363,27 @@ impl SaccadeApp {
             m.content.clear();
             m.reasoning = None;
             m.tool_calls.clear();
-            m.source = Some(cfg.label.clone());
+            m.source = Some(esc_label.clone());
             m.retryable = false;
             m.notice = if pl.images_stripped > 0 {
                 Some(format!(
                     "Vision escalation is disabled: {} image(s) were not sent to {}.",
-                    pl.images_stripped, cfg.label
+                    pl.images_stripped, esc_label
                 ))
             } else {
                 None
             };
         }
         self.stream_msg = Some(idx);
+        // Harness overhead for an escalated turn: everything on the UI thread
+        // between entering this function and handing the POST to the runtime.
+        let esc_elapsed = t_esc_build.elapsed().as_nanos() as u64;
+        let esc_timing = TurnTiming {
+            other_ns: esc_elapsed,
+            dns_cached: true,
+            ..Default::default()
+        };
+        esc_timing.emit(TurnPath::Escalation);
         self.stream_generation = self.stream_generation.wrapping_add(1);
         let generation = self.stream_generation;
         self.busy = true;
@@ -1894,7 +2393,7 @@ impl SaccadeApp {
         self.stream_chars = 0;
         self.escalation_partial = false;
         self.escalation_turn = Some(EscalationTurnInfo { started: Instant::now() });
-        self.status = Some(format!("{} thinking…", cfg.label));
+        self.status = Some(format!("{esc_label} thinking…"));
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         let first = Duration::from_millis(cfg.first_token_timeout_ms.max(1));
@@ -1911,24 +2410,13 @@ impl SaccadeApp {
         self.stream_abort = Some(handle.abort_handle());
     }
 
-    fn escalation_client(&mut self) -> Result<Arc<EscalationClient>, String> {
-        let cfg = &self.config.escalation;
-        if let Some((url, c)) = &self.escalation_client {
-            if url == &cfg.base_url {
-                return Ok(Arc::clone(c));
-            }
-        }
-        let key = escalation::resolve_api_key(cfg);
-        let c = Arc::new(EscalationClient::new(cfg, key)?);
-        self.escalation_client = Some((cfg.base_url.clone(), Arc::clone(&c)));
-        Ok(c)
-    }
-
     /// Enter the escalated route for this turn and log the trigger.
     fn begin_escalation(&mut self, source: &str, reason: &str) {
-        self.escalation_attempted = true;
+        self.escalations_used = self.escalations_used.saturating_add(1);
+        self.escalation_attempted =
+            self.escalations_used >= self.config.routing.max_escalations_per_turn.max(1);
         self.route = Route::Escalated;
-        if self.config.escalation.sticky_after_escalation {
+        if self.config.backends.escalation.sticky_after_escalation {
             self.conv.escalation.sticky = true;
         }
         logging::info(&escalation::log_trigger(
@@ -1956,25 +2444,39 @@ impl SaccadeApp {
                 return;
             }
         };
-        let t_rebuild = Instant::now();
-        let b = &self.config.backend;
-        let model = lr.model_override.clone().unwrap_or_else(|| b.model.clone());
-        let reasoning = if lr.force_think { true } else { b.reasoning };
+        let t_turn_start = Instant::now();
+        let mut timing = TurnTiming::default();
+        let t_schema = Instant::now();
+        let b = self.config.backends.primary.clone();
+        let mut model = lr.model_override.clone().unwrap_or_else(|| b.model.clone());
+        if model.trim().is_empty() {
+            // Empty configured model id: use the first model the endpoint
+            // reports (no hardcoded identifier anywhere).
+            model = self.models.first().cloned().unwrap_or_default();
+        }
+        let (think_param, think_on, think_off, reasoning) = b.thinking_request(lr.force_think);
         let max_tokens = lr.max_tokens_override.unwrap_or(b.max_tokens);
         let tools_enabled = self.config.tools.enabled;
-        let tool_specs: Option<Vec<Value>> = if tools_enabled {
-            let mut specs = tools::specs_for(&self.config.tools);
-            if self.config.research.mode != config::SearchMode::Offline {
-                specs.extend(crate::research::specs());
-            }
-            // Front-end model only: advertise the escalation tool when enabled.
-            if !lr.is_fallback && self.config.escalation.enabled {
-                specs.push(escalation::tool_spec());
-            }
-            Some(specs)
+        // Pre-serialized tier blobs: O(1) Arc attach, byte-for-byte prefix cache.
+        let tiers = self.tool_tiers();
+        let include_escalate = !lr.suppress_escalate_tool && self.config.backends.escalation.enabled;
+        let tool_specs: Option<Arc<Vec<Value>>> = if tools_enabled {
+            Some(tiers.specs_for_turn(lr.tier, include_escalate))
         } else {
             None
         };
+        timing.schema_ns = t_schema.elapsed().as_nanos() as u64;
+        let t_rebuild = Instant::now();
+        // Backend-side tool-argument sanitizer: validate/normalize historical
+        // `function.arguments` into JSON object strings before sending.
+        if b.sanitize_tool_call_args {
+            let t_san = Instant::now();
+            let fixed = tool_tiers::sanitize_history(&mut self.conv.messages);
+            timing.sanitize_ns = t_san.elapsed().as_nanos() as u64;
+            if fixed > 0 {
+                logging::info(&format!("tool-call arguments sanitized: repaired={fixed}"));
+            }
+        }
         let system_prompt = crate::chat::build_system_prompt(
             &self.config.system_prompt,
             tools_enabled,
@@ -1994,9 +2496,9 @@ impl SaccadeApp {
             model: model.clone(),
             temperature,
             max_tokens,
-            reasoning_param: b.reasoning_param.clone(),
-            reasoning_on_value: b.reasoning_on_value.clone(),
-            reasoning_off_value: b.reasoning_off_value.clone(),
+            reasoning_param: think_param.clone(),
+            reasoning_on_value: think_on.clone(),
+            reasoning_off_value: think_off.clone(),
             reasoning,
             tools: tools_enabled,
             image_max_tokens,
@@ -2005,24 +2507,26 @@ impl SaccadeApp {
         // is serialized into a reusable template; a follow-up request only
         // swaps in the conversation and the fresh live timestamp.
         let key = format!(
-            "{}\u{1f}{}\u{1f}{:.4}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
+            "{}\u{1f}{}\u{1f}{:.4}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
             system_prompt,
             model,
             temperature,
             max_tokens,
-            b.reasoning_param.trim(),
-            b.reasoning_on_value.trim(),
-            b.reasoning_off_value.trim(),
+            lr.tier,
+            think_param.trim(),
+            think_on.trim(),
+            think_off.trim(),
             reasoning,
             tools_enabled,
             self.config.research.mode,
             self.config.tools.python_path.trim(),
             image_max_tokens,
+            include_escalate,
         );
         if !matches!(&self.template_cache, Some((k, _)) if *k == key) {
             self.template_cache = Some((
                 key,
-                RequestTemplate::new(&params, &system_prompt, tool_specs.as_deref()),
+                RequestTemplate::new(&params, &system_prompt, tool_specs.as_deref().map(|v| v.as_slice())),
             ));
         }
         let template = &self.template_cache.as_ref().expect("template cache").1;
@@ -2031,7 +2535,7 @@ impl SaccadeApp {
             b.context_tokens,
             max_tokens,
             &system_prompt,
-            tool_specs.as_deref(),
+            tool_specs.as_deref().map(|v| v.as_slice()),
             self.config.history.max_tokens,
             vision,
         );
@@ -2048,10 +2552,10 @@ impl SaccadeApp {
         // every path: chat, screenshot, tool follow-up, retry) is appended
         // after it, so FLM's prefix cache stays valid.
         let live_time = crate::chat::local_time_line();
-        let est = crate::chat::estimate_sections(&system_prompt, tool_specs.as_deref(), &trimmed, &live_time, vision);
+        let est = crate::chat::estimate_sections(&system_prompt, tool_specs.as_deref().map(|v| v.as_slice()), &trimmed, &live_time, vision);
         logging::info(&format!("request sections: {}", est.log_line()));
         if let Some(specs) = tool_specs.as_deref() {
-            let parts: Vec<String> = crate::chat::tool_breakdown(specs)
+            let parts: Vec<String> = crate::chat::tool_breakdown(specs.as_slice())
                 .into_iter()
                 .map(|(n, c, t)| format!("{n}={c}ch/{t}tok"))
                 .collect();
@@ -2059,24 +2563,24 @@ impl SaccadeApp {
         }
         // Log the actual outbound fields from the serialized template, not a
         // reconstruction from settings, so an omitted toggle is visible.
-        let think_param = b.reasoning_param.trim();
-        let think_val = if reasoning { b.reasoning_on_value.trim() } else { b.reasoning_off_value.trim() };
-        let think_sent = !think_param.is_empty() && template.has_reasoning_field(think_param);
+        let think_param_s = think_param.trim();
+        let think_val = if reasoning { think_on.trim() } else { think_off.trim() };
+        let think_sent = !think_param_s.is_empty() && template.has_reasoning_field(think_param_s);
         logging::info(&format!(
             "request sampling: fields=[{}] tools={} think_field={} configured_toggle={} reasoning_on={} response_format=absent top_p=absent top_k=absent min_p=absent penalties=absent history_cap={} context_tokens={} screenshot_max_edge={} screenshot_max_pixels={} vision={} image_max_tokens={}",
             template.body_fields_summary(),
             tool_specs.as_ref().map(|t| t.len()).unwrap_or(0),
             if think_sent {
-                format!("{think_param}={think_val}")
-            } else if think_param.is_empty() {
+                format!("{think_param_s}={think_val}")
+            } else if think_param_s.is_empty() {
                 "none".to_string()
             } else {
-                format!("absent({think_param} had no {} value)", if reasoning { "on" } else { "off" })
+                format!("absent({think_param_s} had no {} value)", if reasoning { "on" } else { "off" })
             },
-            if think_param.is_empty() {
+            if think_param_s.is_empty() {
                 "none".to_string()
             } else {
-                format!("{}/on={}/off={}", think_param, b.reasoning_on_value.trim(), b.reasoning_off_value.trim())
+                format!("{}/on={}/off={}", think_param_s, think_on.trim(), think_off.trim())
             },
             reasoning,
             self.config.history.max_tokens, b.context_tokens, self.config.screenshot.max_edge, self.config.screenshot.max_pixels,
@@ -2097,6 +2601,20 @@ impl SaccadeApp {
             }
         };
         let rebuild_serialize_ms = t_rebuild.elapsed().as_secs_f64() * 1000.0;
+        timing.serialize_ns = t_rebuild.elapsed().as_nanos() as u64;
+        let elapsed = t_turn_start.elapsed().as_nanos() as u64;
+        timing.other_ns = elapsed
+            .saturating_sub(timing.schema_ns)
+            .saturating_sub(timing.serialize_ns)
+            .saturating_sub(timing.state_ns)
+            .saturating_sub(timing.sanitize_ns);
+        timing.dns_cached = true;
+        let turn_path = if lr.suppress_escalate_tool && lr.notice.is_some() {
+            TurnPath::FastFallback
+        } else {
+            TurnPath::Primary
+        };
+        timing.emit(turn_path);
         self.request_estimate = Some(est);
         self.request_body_bytes = body.len();
 
@@ -2225,8 +2743,8 @@ impl SaccadeApp {
         self.escalation_turn = None;
         // Sticky chats keep routing to the escalated model; everything else
         // returns to the normal local model for the next turn.
-        let sticky = self.config.escalation.enabled
-            && self.config.escalation.sticky_after_escalation
+        let sticky = self.config.backends.escalation.enabled
+            && self.config.backends.escalation.sticky_after_escalation
             && self.conv.escalation.sticky;
         if !sticky {
             self.route = Route::Local(LocalRoute::normal());
@@ -2235,7 +2753,7 @@ impl SaccadeApp {
         self.note_activity();
     }
 
-    /// Leave Glimmer for this chat: drop sticky routing plus the pinned date
+    /// Leave the escalation backend for this chat: drop sticky routing plus the pinned date
     /// and reasoning effort, and route the next request to local FLM.
     fn back_to_local(&mut self, ctx: &egui::Context) {
         if self.busy && matches!(self.route, Route::Escalated) {
@@ -2246,12 +2764,49 @@ impl SaccadeApp {
         self.escalation_attempted = false;
         self.fallback_attempted = false;
         self.escalation_overrides = None;
-        self.status = Some("Back to local model.".into());
+        let primary_label = config::backend_label(&self.config.backends.primary);
+        self.status = Some(format!("Back to {primary_label}."));
         self.save_conversation();
         ctx.request_repaint();
     }
 
-    /// Manual escalation of the last user turn (Retry on Glimmer, truncation
+    /// Manual override: re-ask the last turn on the primary backend with the
+    /// full tool tier (and the escalation escape hatch still attached).
+    fn retry_with_full_tools(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.route = Route::Local(LocalRoute {
+            tier: ToolTier::Full,
+            ..LocalRoute::normal()
+        });
+        self.tier_upgrades_used = 0;
+        self.error = None;
+        self.busy = true;
+        self.start_request(ctx);
+    }
+
+    /// Retry the last turn on the primary backend only: keeps the partial
+    /// escalated text, clears sticky routing, and re-asks with the primary's
+    /// full tool tier (no escalation escape hatch on this run).
+    fn retry_on_primary(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        escalation::reset_session(&mut self.conv.escalation);
+        self.escalation_attempted = true;
+        self.fallback_attempted = true;
+        self.route = Route::Local(LocalRoute {
+            tier: ToolTier::Full,
+            suppress_escalate_tool: true,
+            ..LocalRoute::normal()
+        });
+        self.error = None;
+        self.busy = true;
+        self.start_request(ctx);
+    }
+
+    /// Manual escalation of the last user turn (Retry on the escalation backend, truncation
     /// retries). Drops that turn's previous answer/tool messages and asks the
     /// escalated model again with optional overrides.
     fn retry_turn_on_escalation(
@@ -2261,7 +2816,7 @@ impl SaccadeApp {
         reason: &str,
         ctx: &egui::Context,
     ) {
-        if self.busy || !self.config.escalation.enabled {
+        if self.busy || !self.config.backends.escalation.enabled {
             return;
         }
         let Some(last_user) = self.conv.messages.iter().rposition(|m| m.role == Role::User) else {
@@ -2281,6 +2836,8 @@ impl SaccadeApp {
         self.escalation_partial = false;
         self.fallback_attempted = false;
         self.escalation_overrides = overrides;
+        self.escalation_manual_probe = true;
+        self.escalations_used = 0;
         self.busy = true;
         self.begin_escalation(source, reason);
         self.start_request(ctx);
@@ -2544,8 +3101,8 @@ impl SaccadeApp {
             return;
         };
         let mut errs = draft.validate();
-        if draft.backend.auto_start {
-            if let Err(e) = flm::build_launch(&draft.backend) {
+        if draft.backends.primary.auto_start {
+            if let Err(e) = flm::build_launch(&draft.backends.primary) {
                 errs.push(format!("FastFlowLM command: {e}"));
             }
         }
@@ -2561,7 +3118,7 @@ impl SaccadeApp {
             if key.is_empty() { None } else { Some(key.as_str()) },
         );
         let mut new_cfg = draft.clone();
-        new_cfg.backend.api_key = if key.is_empty() { None } else { Some(key) };
+        new_cfg.backends.primary.api_key = if key.is_empty() { None } else { Some(key) };
         match new_cfg.save(&self.config_path) {
             Ok(()) => {
                 apply_theme(ctx, new_cfg.ui.theme);
@@ -2571,8 +3128,11 @@ impl SaccadeApp {
                 let autostart_result = win::set_autostart(new_cfg.ui.start_with_windows);
                 self.config = new_cfg;
                 self.provider = None;
-                self.escalation_client = None;
-                if !self.config.escalation.enabled {
+                self.decision_cache.invalidate_report();
+                self.tool_tiers_cache = None;
+                self.template_cache = None;
+                let _ = self.escalation_breaker();
+                if !self.config.backends.escalation.enabled {
                     self.route = Route::Local(LocalRoute::normal());
                 }
                 self.show_settings = false;
@@ -2642,166 +3202,351 @@ impl SaccadeApp {
             .show(ctx, |ui| {
                 let Some(d) = draft else { return };
                 egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                    ui.collapsing("Model backend (local only)", |ui| {
-                        ui.label("Base URL (must be localhost / 127.0.0.1 / ::1)");
-                        ui.text_edit_singleline(&mut d.backend.base_url);
-                        ui.label("Model");
-                        ui.text_edit_singleline(&mut d.backend.model);
-                        ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml)");
-                        ui.add(egui::TextEdit::singleline(&mut self.api_key_draft).password(true));
-                        ui.horizontal(|ui| {
-                            ui.label("Context tokens");
-                            ui.add(egui::DragValue::new(&mut d.backend.context_tokens).range(512..=1_000_000));
-                            ui.label("Max answer tokens");
-                            ui.add(egui::DragValue::new(&mut d.backend.max_tokens).range(1..=32768));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Temperature (non-thinking)");
-                            ui.add(egui::DragValue::new(&mut d.backend.temperature).range(0.0..=2.0).speed(0.05));
-                            ui.label("Thinking");
-                            ui.add(egui::DragValue::new(&mut d.backend.thinking_temperature).range(0.0..=2.0).speed(0.05));
-                            ui.checkbox(&mut d.backend.reasoning, "Reasoning toggle");
-                        });
-                        ui.label("Thinking parameter / on-value / off-value (empty off-value = send nothing when off)");
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut d.backend.reasoning_param);
-                            ui.text_edit_singleline(&mut d.backend.reasoning_on_value);
-                            ui.text_edit_singleline(&mut d.backend.reasoning_off_value);
-                        });
-                        ui.separator();
-                        ui.checkbox(
-                            &mut d.backend.auto_start,
-                            "Start FastFlowLM at Saccade startup (loads the model so it's ready)",
-                        );
-                        ui.label("FastFlowLM executable (empty = `flm` from PATH; a pasted full command is split automatically)");
-                        ui.text_edit_singleline(&mut d.backend.executable);
-                        ui.label("Arguments (options only, e.g. `-c 32768 --pmode performance`; `{model}` = configured model. `serve <model>` is always added once, and `--port <port>` from the base URL is enforced)");
-                        ui.text_edit_singleline(&mut d.backend.arguments);
-                        match flm::build_launch(&d.backend) {
-                            Ok(l) => {
-                                ui.label(RichText::new(format!("Launch: {}", l.command_line())).small().weak());
-                            }
-                            Err(e) => {
-                                ui.label(RichText::new(format!("Launch problem: {e}")).small().color(Color32::from_rgb(240, 120, 100)));
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!backend_busy, egui::Button::new("Start FastFlowLM"))
-                                .on_hover_text("Start the backend with these values if it is not already running")
-                                .clicked()
-                            {
-                                start_flm_clicked = true;
-                            }
-                            if ui
-                                .add_enabled(!backend_busy, egui::Button::new("Restart FastFlowLM"))
-                                .on_hover_text("Stop the running FastFlowLM process, then start it again with these values")
-                                .clicked()
-                            {
-                                restart_flm_clicked = true;
-                            }
-                            if backend_busy {
-                                ui.label(RichText::new("working…").small().weak());
-                            }
-                        });
-                    });
-
-                    ui.collapsing("Tools", |ui| {
-                        ui.checkbox(&mut d.tools.enabled, "Allow the model to call local tools");
-                        ui.label("Calculator, math and SymPy run without confirmation; every other tool asks first.");
-                        ui.label("SymPy uses the bundled Python 3.12 + SymPy runtime (unpacked automatically, no install needed).");
-                        ui.label("Python interpreter override for SymPy (empty = use the bundled Python)");
-                        ui.text_edit_singleline(&mut d.tools.python_path);
-                        ui.horizontal(|ui| {
-                            ui.label("SymPy timeout (s)");
-                            ui.add(egui::DragValue::new(&mut d.tools.sympy_timeout_s).range(3..=120));
-                        });
-                    });
-
-                    ui.collapsing("Web research (free, no keys)", |ui| {
-                        ui.label("Mode");
-                        egui::ComboBox::from_id_salt("research-mode")
-                            .selected_text(d.research.mode.label())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut d.research.mode, config::SearchMode::Offline, "Offline — no network tools");
-                                ui.selectable_value(&mut d.research.mode, config::SearchMode::Automatic, "Automatic — model decides");
-                                ui.selectable_value(&mut d.research.mode, config::SearchMode::Research, "Research — cite sources");
+                    ui.collapsing("Routing & backends", |ui| {
+                        ui.label(RichText::new("Three abstract roles. Every endpoint, model id, label, request flag and gate prompt below comes from config; nothing is built into the app.").small().weak());
+                        egui::CollapsingHeader::new("Primary backend (default chat)")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Display label");
+                                    opt_text(ui, &mut d.backends.primary.display_name, "optional; falls back to model id");
+                                    ui.label("Model");
+                                    ui.text_edit_singleline(&mut d.backends.primary.model);
+                                    ui.label("(empty = first model the endpoint lists)");
+                                });
+                                ui.label("Base URL (any OpenAI-compatible endpoint)");
+                                ui.text_edit_singleline(&mut d.backends.primary.base_url);
+                                ui.horizontal(|ui| {
+                                    ui.label("Chat path");
+                                    ui.text_edit_singleline(&mut d.backends.primary.chat_path);
+                                    ui.label("Models path");
+                                    ui.text_edit_singleline(&mut d.backends.primary.models_path);
+                                });
+                                ui.label("Environment variable holding the bearer token (empty = none; the value itself is never stored here)");
+                                opt_text(ui, &mut d.backends.primary.api_key_env, "e.g. MY_BACKEND_KEY");
+                                ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml)");
+                                ui.add(egui::TextEdit::singleline(&mut self.api_key_draft).password(true));
+                                ui.horizontal(|ui| {
+                                    ui.label("Thinking parameter (empty = send none)");
+                                    opt_text(ui, &mut d.backends.primary.thinking_param, "field name");
+                                    let mut mode = match d.backends.primary.thinking_override {
+                                        None => 0,
+                                        Some(true) => 1,
+                                        Some(false) => 2,
+                                    };
+                                    egui::ComboBox::from_id_salt("primary-think-override")
+                                        .selected_text(match mode {
+                                            1 => "always on",
+                                            2 => "always off",
+                                            _ => "not sent",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut mode, 0, "not sent");
+                                            ui.selectable_value(&mut mode, 1, "always on");
+                                            ui.selectable_value(&mut mode, 2, "always off");
+                                        });
+                                    d.backends.primary.thinking_override = match mode {
+                                        1 => Some(true),
+                                        2 => Some(false),
+                                        _ => None,
+                                    };
+                                });
+                                ui.checkbox(&mut d.backends.primary.supports_images, "Primary model accepts images");
+                                ui.checkbox(&mut d.backends.primary.sanitize_tool_call_args, "Normalize historical tool-call arguments into JSON objects");
+                                ui.horizontal(|ui| {
+                                    ui.label("Context tokens");
+                                    ui.add(egui::DragValue::new(&mut d.backends.primary.context_tokens).range(512..=1_000_000));
+                                    ui.label("Max answer tokens");
+                                    ui.add(egui::DragValue::new(&mut d.backends.primary.max_tokens).range(1..=32768));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Temperature (non-thinking)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.primary.temperature).range(0.0..=2.0).speed(0.05));
+                                    ui.label("Thinking");
+                                    ui.add(egui::DragValue::new(&mut d.backends.primary.thinking_temperature).range(0.0..=2.0).speed(0.05));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Connect timeout (ms)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.primary.connect_timeout_ms).range(50..=10000));
+                                    ui.label("Request (ms)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.primary.request_timeout_ms).range(1000..=3_600_000));
+                                });
                             });
-                        ui.label("SearXNG base URL for web_search (empty = off; e.g. http://localhost:8888 or your tailnet https://host.ts.net:8888 — this configured host may be on a private/tailnet address)");
-                        ui.text_edit_singleline(&mut d.research.searxng_url);
-                        ui.label("Contact for User-Agent (optional email/URL, requested by scholarly APIs)");
-                        ui.text_edit_singleline(&mut d.research.user_agent_contact);
-                        ui.horizontal(|ui| {
-                            ui.label("Results per search");
-                            ui.add(egui::DragValue::new(&mut d.research.max_results).range(1..=10));
-                            ui.label("Max chars per source");
-                            ui.add(egui::DragValue::new(&mut d.research.max_chars_per_source).range(300..=24000));
-                            ui.label("Max snippet chars");
-                            ui.add(egui::DragValue::new(&mut d.research.max_snippet_chars).range(40..=2000));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Timeout (s)");
-                            ui.add(egui::DragValue::new(&mut d.research.request_timeout_s).range(5..=60));
-                            ui.label("Min spacing (ms)");
-                            ui.add(egui::DragValue::new(&mut d.research.min_interval_ms).range(250..=5000));
-                        });
-                        ui.label("Direct public APIs: Wikipedia, Wikidata, arXiv, Crossref, PubMed, webpage reader.");
-                    });
 
-                    ui.collapsing("Model escalation (Glimmer)", |ui| {
-                        ui.checkbox(&mut d.escalation.enabled, "Enable escalation to the stronger model");
-                        ui.label("Local FastFlowLM stays the front end; multi-step STEM, statics, proofs and complex debugging are escalated via the escalate_reasoning tool.");
-                        ui.horizontal(|ui| {
-                            ui.label("Label");
-                            ui.text_edit_singleline(&mut d.escalation.label);
-                            ui.label("Model");
-                            ui.text_edit_singleline(&mut d.escalation.model);
+                        egui::CollapsingHeader::new("Escalation backend (optional secondary chat)")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.checkbox(&mut d.backends.escalation.enabled, "Enable the escalation backend");
+                                ui.label(RichText::new("The primary backend stays the default; the gate or the primary's escalate tool can hand a turn over. It is never required online at startup.").small().weak());
+                                ui.horizontal(|ui| {
+                                    ui.label("Display label");
+                                    opt_text(ui, &mut d.backends.escalation.display_name, "optional; falls back to model id");
+                                    ui.label("Model");
+                                    ui.text_edit_singleline(&mut d.backends.escalation.model);
+                                });
+                                ui.label("Base URL (OpenAI-compatible; remote or local, may be a private host)");
+                                ui.text_edit_singleline(&mut d.backends.escalation.base_url);
+                                ui.horizontal(|ui| {
+                                    ui.label("Chat path");
+                                    ui.text_edit_singleline(&mut d.backends.escalation.chat_path);
+                                    ui.label("Models path");
+                                    ui.text_edit_singleline(&mut d.backends.escalation.models_path);
+                                });
+                                ui.label("Environment variable holding the bearer token (empty = no Authorization header)");
+                                opt_text(ui, &mut d.backends.escalation.api_key_env, "environment variable name");
+                                ui.horizontal(|ui| {
+                                    ui.label("Reasoning effort parameter (empty = omit)");
+                                    opt_text(ui, &mut d.backends.escalation.reasoning_effort_param, "field name");
+                                    ui.label("Default effort");
+                                    ui.text_edit_singleline(&mut d.backends.escalation.default_reasoning_effort);
+                                });
+                                ui.label("Effort levels (comma-separated)");
+                                let mut levels = d.backends.escalation.reasoning_effort_levels.join(", ");
+                                if ui.text_edit_singleline(&mut levels).changed() {
+                                    d.backends.escalation.reasoning_effort_levels = levels
+                                        .split(',')
+                                        .map(|t| t.trim().to_string())
+                                        .filter(|t| !t.is_empty())
+                                        .collect();
+                                }
+                                ui.checkbox(&mut d.backends.escalation.reasoning_effort_in_template_kwargs, "Send the effort value inside chat_template_kwargs");
+                                ui.checkbox(&mut d.backends.escalation.pin_effort_per_session, "Pin the effort for the session");
+                                ui.checkbox(&mut d.backends.escalation.pin_session_date, "Pin current_date in chat_template_kwargs for the session");
+                                ui.checkbox(&mut d.backends.escalation.sticky_after_escalation, "Keep follow-up turns in this chat on the escalation backend");
+                                ui.checkbox(&mut d.backends.escalation.supports_return_to_primary_tool, "Offer return_to_primary to the escalation model");
+                                ui.checkbox(&mut d.backends.escalation.supports_images, "Escalation model accepts images (off = images stripped with a notice)");
+                                ui.checkbox(&mut d.backends.escalation.sanitize_tool_call_args, "Normalize historical tool-call arguments into JSON objects");
+                                ui.horizontal(|ui| {
+                                    ui.label("Connect timeout (ms)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.connect_timeout_ms).range(100..=30000));
+                                    ui.label("First token (ms)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.first_token_timeout_ms).range(200..=600000));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Request (ms)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.request_timeout_ms).range(5000..=3600000));
+                                    ui.label("Stream idle (ms)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.stream_idle_timeout_ms).range(500..=120000));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Temperature");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.temperature).speed(0.05).range(0.0..=2.0));
+                                    ui.label("top_p");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.top_p).speed(0.01).range(0.0..=1.0));
+                                    ui.label("top_k (0 = omit)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.top_k).range(0..=500));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Max tokens");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.max_tokens).range(256..=65536));
+                                    ui.label("Retry max tokens");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.retry_max_tokens).range(256..=131072));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("History cap (tokens)");
+                                    ui.add(egui::DragValue::new(&mut d.backends.escalation.history_cap).range(0..=32768));
+                                });
+                                ui.label("Forwarded tools (comma-separated)");
+                                let mut forwarded = d.backends.escalation.forward_tools.join(", ");
+                                if ui.text_edit_singleline(&mut forwarded).changed() {
+                                    d.backends.escalation.forward_tools = forwarded
+                                        .split(',')
+                                        .map(|t| t.trim().to_string())
+                                        .filter(|t| !t.is_empty())
+                                        .collect();
+                                }
+                                ui.label("Extra headers (one `Name: value` per line; sent on every escalation request)");
+                                let mut hdrs = d
+                                    .backends
+                                    .escalation
+                                    .extra_headers
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}: {v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if ui.text_edit_multiline(&mut hdrs).changed() {
+                                    d.backends.escalation.extra_headers = hdrs
+                                        .lines()
+                                        .filter_map(|l| l.split_once(':'))
+                                        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                                        .filter(|(k, _)| !k.is_empty())
+                                        .collect();
+                                }
+                            });
+
+                        egui::CollapsingHeader::new("Decision gate (optional pre-routing)")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                let dec = &mut d.routing.decision;
+                                ui.checkbox(&mut dec.enabled, "Ask the decision endpoint where each new turn should run");
+                                ui.label(RichText::new("One lightweight POST with compact state and structured questions; skipped while the chat is sticky on the escalation backend, on manual retries, or while the breaker is open.").small().weak());
+                                ui.horizontal(|ui| {
+                                    ui.label("Display label");
+                                    opt_text(ui, &mut dec.display_name, "optional");
+                                    ui.label("Model");
+                                    ui.text_edit_singleline(&mut dec.model);
+                                });
+                                ui.checkbox(&mut dec.allow_auto_pick_model, "Allow an empty model id (pick the first listed model)");
+                                ui.label("Base URL");
+                                ui.text_edit_singleline(&mut dec.base_url);
+                                ui.horizontal(|ui| {
+                                    ui.label("Gate endpoint");
+                                    ui.text_edit_singleline(&mut dec.endpoint);
+                                    ui.label("Models endpoint");
+                                    ui.text_edit_singleline(&mut dec.models_endpoint);
+                                });
+                                ui.label("Environment variable holding the bearer token (empty = none)");
+                                opt_text(ui, &mut dec.api_key_env, "environment variable name");
+                                ui.horizontal(|ui| {
+                                    ui.label("Escalate threshold");
+                                    ui.add(egui::DragValue::new(&mut dec.escalate_threshold).speed(0.01).range(0.10..=0.95));
+                                    ui.label("Full-tools promote prob");
+                                    ui.add(egui::DragValue::new(&mut dec.full_tools_promote_prob).speed(0.01).range(0.0..=1.0));
+                                    ui.label("Timeout (ms)");
+                                    ui.add(egui::DragValue::new(&mut dec.timeout_ms).range(100..=30000));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Max state chars");
+                                    ui.add(egui::DragValue::new(&mut dec.max_state_chars).range(200..=16000));
+                                    ui.label("Probe interval (s)");
+                                    ui.add(egui::DragValue::new(&mut dec.probe_interval_s).range(1..=600));
+                                });
+                                ui.checkbox(&mut dec.include_images, "Pass images (PNG/JPEG/WebP) to the gate");
+                                ui.label("needs_escalation question");
+                                ui.text_edit_multiline(&mut dec.questions.needs_escalation);
+                                ui.label("tool_tier instructions");
+                                ui.text_edit_multiline(&mut dec.questions.tool_tier.instructions);
+                                for key in ["none", "basic", "full"] {
+                                    ui.horizontal(|ui| {
+                                        ui.label(key);
+                                        let mut v = dec.questions.tool_tier.criteria.get(key).cloned().unwrap_or_default();
+                                        if ui.text_edit_singleline(&mut v).changed() {
+                                            dec.questions.tool_tier.criteria.insert(key.to_string(), v);
+                                        }
+                                    });
+                                }
+                                ui.checkbox(&mut dec.questions.initial_effort.enabled, "Ask for an initial effort level");
+                                ui.label("initial_effort instructions");
+                                ui.text_edit_multiline(&mut dec.questions.initial_effort.instructions);
+                                for lvl in d.backends.escalation.reasoning_effort_levels.clone() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&lvl);
+                                        let mut v = dec.questions.initial_effort.criteria.get(&lvl).cloned().unwrap_or_default();
+                                        if ui.text_edit_singleline(&mut v).changed() {
+                                            dec.questions.initial_effort.criteria.insert(lvl.clone(), v);
+                                        }
+                                    });
+                                }
+                            });
+
+                        egui::CollapsingHeader::new("Routing, tiers and breaker")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                let r = &mut d.routing;
+                                ui.label("When the escalation backend is unavailable");
+                                egui::ComboBox::from_id_salt("offline-fallback-mode")
+                                    .selected_text(match r.offline_fallback_mode {
+                                        config::OfflineMode::StayOnPrimary => "Stay on the primary backend",
+                                        config::OfflineMode::ErrorOnly => "Show the error and offer Retry only",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut r.offline_fallback_mode, config::OfflineMode::StayOnPrimary, "Stay on the primary backend");
+                                        ui.selectable_value(&mut r.offline_fallback_mode, config::OfflineMode::ErrorOnly, "Show the error and offer Retry only");
+                                    });
+                                ui.label("Tool tiers (comma-separated tool names; `full` accepts `*` for every registered tool)");
+                                ui.horizontal(|ui| {
+                                    ui.label("none");
+                                    let mut v = r.tool_tiers.none.join(", ");
+                                    if ui.text_edit_singleline(&mut v).changed() {
+                                        r.tool_tiers.none = split_list(&v);
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("basic");
+                                    let mut v = r.tool_tiers.basic.join(", ");
+                                    if ui.text_edit_singleline(&mut v).changed() {
+                                        r.tool_tiers.basic = split_list(&v);
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("full");
+                                    match &mut r.tool_tiers.full {
+                                        config::TierTools::All => {
+                                            ui.label("* (every registered tool)");
+                                            if ui.button("list explicitly").clicked() {
+                                                r.tool_tiers.full = config::TierTools::Only(Vec::new());
+                                            }
+                                        }
+                                        config::TierTools::Only(names) => {
+                                            let mut v = names.join(", ");
+                                            if ui.text_edit_singleline(&mut v).changed() {
+                                                *names = split_list(&v);
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Tier upgrades per turn");
+                                    ui.add(egui::DragValue::new(&mut r.max_tier_upgrades_per_turn).range(0..=4));
+                                    ui.label("Escalation hops per turn");
+                                    ui.add(egui::DragValue::new(&mut r.max_escalations_per_turn).range(1..=4));
+                                });
+                                ui.label("Circuit breaker");
+                                ui.horizontal(|ui| {
+                                    ui.label("Failures to open");
+                                    ui.add(egui::DragValue::new(&mut r.breaker.consecutive_failures_to_open).range(1..=10));
+                                    ui.label("Open cooldown (ms)");
+                                    ui.add(egui::DragValue::new(&mut r.breaker.open_cooldown_ms).range(100..=120_000));
+                                    ui.label("Max cooldown (ms)");
+                                    ui.add(egui::DragValue::new(&mut r.breaker.max_cooldown_ms).range(100..=600_000));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Probe interval (ms)");
+                                    ui.add(egui::DragValue::new(&mut r.breaker.probe_interval_ms).range(500..=120_000));
+                                    ui.label("Probe timeout (ms)");
+                                    ui.add(egui::DragValue::new(&mut r.breaker.probe_timeout_ms).range(50..=5000));
+                                });
+                                ui.checkbox(&mut r.breaker.immediate_open_on_hard_net_err, "Open immediately on a hard network error");
+                            });
+
+                        ui.separator();
+                        ui.collapsing("Backend launcher (optional auto-start)", |ui| {
+                            ui.checkbox(
+                                &mut d.backends.primary.auto_start,
+                                "Start the local runtime with Saccade (loads the model so it's ready)",
+                            );
+                            ui.label("Executable (empty = `flm` from PATH; a pasted full command is split automatically)");
+                            ui.text_edit_singleline(&mut d.backends.primary.executable);
+                            ui.label("Arguments (options only, e.g. `-c 32768 --pmode performance`; `{model}` = configured model. `serve <model>` is always added once, and `--port <port>` from the base URL is enforced)");
+                            ui.text_edit_singleline(&mut d.backends.primary.arguments);
+                            match flm::build_launch(&d.backends.primary) {
+                                Ok(l) => {
+                                    ui.label(RichText::new(format!("Launch: {}", l.command_line())).small().weak());
+                                }
+                                Err(e) => {
+                                    ui.label(RichText::new(format!("Launch problem: {e}")).small().color(Color32::from_rgb(240, 120, 100)));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!backend_busy, egui::Button::new("Start backend"))
+                                    .on_hover_text("Start the backend with these values if it is not already running")
+                                    .clicked()
+                                {
+                                    start_flm_clicked = true;
+                                }
+                                if ui
+                                    .add_enabled(!backend_busy, egui::Button::new("Restart backend"))
+                                    .on_hover_text("Stop the running backend process, then start it again with these values")
+                                    .clicked()
+                                {
+                                    restart_flm_clicked = true;
+                                }
+                                if backend_busy {
+                                    ui.label(RichText::new("working…").small().weak());
+                                }
+                            });
                         });
-                        ui.label("Endpoint base URL (OpenAI-compatible, e.g. http://richard-llm:8001/v1 — this may be a private/tailnet host)");
-                        ui.text_edit_singleline(&mut d.escalation.base_url);
-                        ui.label("Environment variable holding the bearer token (empty variable = no Authorization header; the value itself is never stored here)");
-                        ui.text_edit_singleline(&mut d.escalation.api_key_env);
-                        ui.horizontal(|ui| {
-                            ui.label("Reasoning effort");
-                            ui.text_edit_singleline(&mut d.escalation.reasoning_effort);
-                            ui.checkbox(&mut d.escalation.reasoning_effort_in_template_kwargs, "send inside chat_template_kwargs");
-                        });
-                        ui.checkbox(&mut d.escalation.pin_session_date, "Pin current_date in chat_template_kwargs for the session");
-                        ui.checkbox(&mut d.escalation.sticky_after_escalation, "Keep routing follow-up turns in this chat to the escalated model");
-                        ui.horizontal(|ui| {
-                            ui.label("Connect timeout (ms)");
-                            ui.add(egui::DragValue::new(&mut d.escalation.connect_timeout_ms).range(250..=30000));
-                            ui.label("First token (ms)");
-                            ui.add(egui::DragValue::new(&mut d.escalation.first_token_timeout_ms).range(1000..=600000));
-                            ui.label("Request (ms)");
-                            ui.add(egui::DragValue::new(&mut d.escalation.request_timeout_ms).range(5000..=3600000));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Temperature");
-                            ui.add(egui::DragValue::new(&mut d.escalation.temperature).speed(0.05).range(0.0..=2.0));
-                            ui.label("top_p");
-                            ui.add(egui::DragValue::new(&mut d.escalation.top_p).speed(0.01).range(0.0..=1.0));
-                            ui.label("top_k (0 = omit)");
-                            ui.add(egui::DragValue::new(&mut d.escalation.top_k).range(0..=500));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Max tokens");
-                            ui.add(egui::DragValue::new(&mut d.escalation.max_tokens).range(256..=65536));
-                            ui.label("History cap (tokens)");
-                            ui.add(egui::DragValue::new(&mut d.escalation.history_cap).range(0..=32768));
-                        });
-                        ui.checkbox(&mut d.escalation.supports_vision, "Escalated model accepts images (off = images stripped with a notice)");
-                        ui.label("Forwarded tools (comma-separated; escalate_reasoning is never forwarded)");
-                        let mut forwarded = d.escalation.forward_tools.join(", ");
-                        if ui.text_edit_singleline(&mut forwarded).changed() {
-                            d.escalation.forward_tools = forwarded
-                                .split(',')
-                                .map(|t| t.trim().to_string())
-                                .filter(|t| !t.is_empty())
-                                .collect();
-                        }
-                        ui.label("Fallback local FLM model when unreachable (empty = no automatic fallback)");
-                        ui.text_edit_singleline(&mut d.escalation.fallback_local_model);
                     });
 
                     ui.collapsing("Appearance", |ui| {
@@ -2957,8 +3702,8 @@ impl SaccadeApp {
             let backend = self
                 .settings_draft
                 .as_ref()
-                .map(|d| d.backend.clone())
-                .unwrap_or_else(|| self.config.backend.clone());
+                .map(|d| d.backends.primary.clone())
+                .unwrap_or_else(|| self.config.backends.primary.clone());
             self.manual_flm_action(backend, restart_flm_clicked, ctx);
         }
         if check_updates_now && !save_clicked {
@@ -3049,7 +3794,7 @@ impl SaccadeApp {
             .iter()
             .rposition(|m| m.role == Role::Assistant)
             == Some(idx);
-        let escalated_label = self.config.escalation.label.clone();
+        let escalated_label = config::escalation_label(&self.config.backends.escalation);
         let has_last_user = self.conv.messages[..idx]
             .iter()
             .rev()
@@ -3155,26 +3900,64 @@ impl SaccadeApp {
                             );
                         }
                     }
-                    if self.config.escalation.enabled
+                    let primary_label_now = config::backend_label(&self.config.backends.primary);
+                    if self.config.backends.escalation.enabled
                         && msg.source.as_deref() != Some(escalated_label.as_str())
                     {
                         if ui
-                            .small_button("Retry on Glimmer")
+                            .small_button(format!("Retry on {escalated_label}"))
                             .on_hover_text(format!(
-                                "Re-run this turn's raw user message on {}",
-                                escalated_label
+                                "Re-run this turn's raw user message on {escalated_label}"
                             ))
                             .clicked()
                         {
-                            self.retry_turn_on_escalation(None, "manual", "retry_on_glimmer", ui.ctx());
+                            self.retry_turn_on_escalation(
+                                None,
+                                "manual",
+                                "retry_on_escalation",
+                                ui.ctx(),
+                            );
+                        }
+                    }
+                    // Interrupted escalated output: explicitly offered, never
+                    // restarted automatically over the partial text.
+                    if msg.retryable
+                        && matches!(self.route, Route::Local(_))
+                        && msg.source.as_deref() == Some(escalated_label.as_str())
+                        && self.config.backends.escalation.enabled
+                    {
+                        if ui
+                            .small_button(format!("Retry on {primary_label_now}"))
+                            .clicked()
+                        {
+                            self.retry_on_primary(ui.ctx());
+                        }
+                    }
+                    // Manual tier override: re-ask this turn on the primary
+                    // backend with the full tool set attached.
+                    if matches!(self.route, Route::Local(_))
+                        && msg.source.as_deref() == Some(primary_label_now.as_str())
+                    {
+                        if ui
+                            .small_button("Retry with Full Tools")
+                            .on_hover_text("Re-ask this turn on the primary backend with every registered tool")
+                            .clicked()
+                        {
+                            self.retry_with_full_tools(ui.ctx());
                         }
                     }
                     if (self.conv.escalation.sticky
                         || matches!(self.route, Route::Escalated)
                         || msg.source.as_deref() == Some(escalated_label.as_str()))
-                        && self.config.escalation.enabled
+                        && self.config.backends.escalation.enabled
                     {
-                        if ui.small_button("Back to Local").clicked() {
+                        if ui
+                            .small_button(format!("Back to {primary_label_now}"))
+                            .on_hover_text(format!(
+                                "Leave {escalated_label} for this chat and reset the pinned date/effort"
+                            ))
+                            .clicked()
+                        {
                             self.back_to_local(ui.ctx());
                         }
                     }
@@ -3472,7 +4255,7 @@ impl eframe::App for SaccadeApp {
             let (selection, _row_layout) = header_selector_row(
                 ui,
                 self.config.research.mode,
-                &self.config.backend.model,
+                &self.config.backends.primary.model,
                 &self.models,
                 self.models_loading,
                 self.models_error.as_deref(),
@@ -3480,25 +4263,43 @@ impl eframe::App for SaccadeApp {
                 self.busy,
             );
             header_selection = selection;
-            // Escalated/sticky session marker with a one-click return to local.
+            // Escalated/sticky session marker with a one-click return to primary.
             let escalated_route = matches!(self.route, Route::Escalated);
-            if self.config.escalation.enabled
+            let primary_label = config::backend_label(&self.config.backends.primary);
+            let esc_label_hdr = config::escalation_label(&self.config.backends.escalation);
+            if self.config.backends.escalation.enabled
                 && (self.conv.escalation.sticky || escalated_route)
             {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Escalated · {}", self.config.escalation.label))
-                            .small()
-                            .strong(),
-                    );
+                    ui.label(RichText::new(format!("Escalated · {esc_label_hdr}")).small().strong());
                     if ui
-                        .small_button("Back to Local")
-                        .on_hover_text("Leave Glimmer for this chat and reset the session date/effort")
+                        .small_button(format!("Back to {primary_label}"))
+                        .on_hover_text(format!(
+                            "Leave {esc_label_hdr} for this chat and reset the session date/effort"
+                        ))
                         .clicked()
                     {
                         self.back_to_local(ctx);
                     }
                 });
+            }
+            // Status pills: escalation breaker state + decision-gate readiness.
+            if self.config.backends.escalation.enabled {
+                let pill = match self.breaker_state() {
+                    Some(st) => st.pill(&esc_label_hdr),
+                    None => format!("{esc_label_hdr}: checking…"),
+                };
+                ui.label(RichText::new(pill).small().weak());
+            }
+            if self.config.routing.decision.enabled {
+                let dec = &self.config.routing.decision;
+                let dec_label = config::decision_label(dec);
+                let _ = dec;
+                let dec_state = match self.decision_cache.last.as_ref().map(|r| r.status) {
+                    Some(decision::ProbeStatus::Ready) => "ready",
+                    _ => "off",
+                };
+                ui.label(RichText::new(format!("{dec_label}: {dec_state}")).small().weak());
             }
             if let Some(err) = self.error.clone() {
                 ui.label(RichText::new(err).color(Color32::from_rgb(240, 120, 100)));
@@ -3518,8 +4319,8 @@ impl eframe::App for SaccadeApp {
             self.refresh_models(ctx);
         }
         if let Some(m) = header_selection.model {
-            if m != self.config.backend.model {
-                self.config.backend.model = m.clone();
+            if m != self.config.backends.primary.model {
+                self.config.backends.primary.model = m.clone();
                 self.status = Some(format!("Model: {m}"));
                 if let Err(e) = self.config.save(&self.config_path) {
                     self.error = Some(format!("model not saved: {e}"));
@@ -3529,7 +4330,7 @@ impl eframe::App for SaccadeApp {
         if flm_clicked {
             // Restart handles both cases: a running FLM is stopped first; if
             // nothing runs, it simply starts the backend.
-            let backend = self.config.backend.clone();
+            let backend = self.config.backends.primary.clone();
             self.manual_flm_action(backend, true, ctx);
         }
         egui::Panel::bottom("composer").show(root_ui, |ui| {
@@ -3642,7 +4443,7 @@ impl eframe::App for SaccadeApp {
                 .stick_to_bottom(true);
             scroll.show(ui, |ui| {
                 // Re-read the length each step: a message action (Retry on
-                // Glimmer, truncation retry) can truncate the tail this frame.
+                // escalation retry, truncation retry) can truncate the tail this frame.
                 let mut idx = 0;
                 while idx < self.conv.messages.len() {
                     self.message_ui(ui, idx);

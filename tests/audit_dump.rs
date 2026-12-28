@@ -78,8 +78,8 @@ fn print_breakdown() {
     let att = ImageAttachment { mime: "image/jpeg".into(), data_b64: "A".repeat(1000), width: 1600, height: 1000, label: Some("screenshot".into()) };
     println!("-- sample image in history: est {} tok (Qwen3.5 32-px grid), {} tok (Gemma4 / Nemotron E4B, budget 1120)", chat::estimate_image_tokens(&att, chat::VisionModel::Qwen35), chat::estimate_image_tokens(&att, chat::VisionModel::Gemma4 { budget: 1120 }));
 
-    let ctx: u32 = cfg.backend.context_tokens;
-    let max: u32 = cfg.backend.max_tokens;
+    let ctx: u32 = cfg.backends.primary.context_tokens;
+    let max: u32 = cfg.backends.primary.max_tokens;
     let reserved = estimate_tokens_text(&sys) + estimate_tools_tokens(&specs) + chat::REQUEST_SAFETY_TOKENS;
     let budget = ctx.saturating_sub(max).saturating_sub(reserved).max(128);
     println!("-- trim budget: context {ctx} - max_tokens {max} - reserved {reserved} -> history budget {budget}");

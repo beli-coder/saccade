@@ -21,8 +21,8 @@ pub const DEFAULT_EXECUTABLE: &str = "flm";
 /// Shipped through prealpha.17; kept so config migration can replace only an
 /// unmodified copy.
 pub const PRIOR_DEFAULT_ARGUMENTS: &str = "serve {model} -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 -r 3";
-/// `--img-pre-resize 0` = keep the original image size; FLM's own Qwen3.5
-/// `max_pixels` cap (16,777,216 px) then does the only downscale.
+/// `--img-pre-resize 0` = keep the original image size; the local runtime's
+/// own `max_pixels` cap (16,777,216 px) then does the only downscale.
 pub const DEFAULT_ARGUMENTS: &str = "serve {model} -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 --img-pre-resize 0";
 pub const DEFAULT_FLM_PORT: u16 = 52625;
 
@@ -418,7 +418,9 @@ mod tests {
     use super::*;
 
     fn base() -> BackendConfig {
-        BackendConfig::default()
+        let mut b = BackendConfig::default();
+        b.model = "fixture-model".into();
+        b
     }
 
     fn args(launch: &Launch) -> Vec<&str> {
@@ -468,11 +470,18 @@ mod tests {
 
     #[test]
     fn default_command_is_flm_serve_model_on_the_default_port() {
-        let l = build_launch(&base()).unwrap();
+        // No model id is baked into the defaults: an unconfigured backend fails
+        // with a clear error instead of launching some arbitrary model.
+        let err = build_launch(&BackendConfig::default()).unwrap_err();
+        assert!(err.contains("No model is configured"), "{err}");
+
+        let mut b = base();
+        b.model = "fixture-model".into();
+        let l = build_launch(&b).unwrap();
         assert_eq!(l.exe, "flm");
         assert_eq!(
             l.command_line(),
-            "flm serve qwen3.5-dflash2:9b -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 --img-pre-resize 0"
+            "flm serve fixture-model -c 32768 --port 52625 --pmode turbo --prefix-cache-mb 4096 --prefix-slots 8 --prefix-min-gain 64 --prefix-min-boundary 128 --img-pre-resize 0"
         );
     }
 
@@ -605,7 +614,7 @@ mod tests {
         b.base_url = "http://127.0.0.1:6000/v1".into();
         b.arguments = "serve {model}".into();
         let l = build_launch(&b).unwrap();
-        assert_eq!(args(&l), vec!["serve", "qwen3.5-dflash2:9b", "--port", "6000"]);
+        assert_eq!(args(&l), vec!["serve", "fixture-model", "--port", "6000"]);
     }
 
     #[test]

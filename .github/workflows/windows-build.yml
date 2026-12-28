@@ -1,0 +1,30 @@
+name: Windows release build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "feat/**"
+      - "release/**"
+    tags:
+      - "v*"
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload saccade.exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: saccade-windows-release
+          archive: false
+          path: target/release/saccade.exe

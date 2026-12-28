@@ -1,5 +1,5 @@
-//! Model escalation: hand hard turns to a stronger remote model (Muse Glimmer
-//! 1.5 on Richard's machine by default) while ordinary chat stays local.
+//! Model escalation: hand hard turns to the configured secondary chat backend
+//! (the `escalation` role) while ordinary chat stays on the primary backend.
 //!
 //! This module is portable (no UI): tool schema, request translation, SSE
 //! parsing with inline `<think>` fallback, the remote streaming client, session
@@ -66,6 +66,74 @@ pub fn parse_reason(arguments: &str) -> String {
     }
 }
 
+/// Control tool exposed on escalated turns (when the backend config enables
+/// `supports_return_to_primary_tool`): hand this turn back to the primary
+/// backend and clear the sticky escalation state.
+pub const RETURN_TO_PRIMARY_TOOL: &str = "return_to_primary";
+
+pub fn return_to_primary_spec() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": RETURN_TO_PRIMARY_TOOL,
+            "description": "Send this turn back to the primary backend when it is a better fit (local tools, files, screen, or a simpler request). Clears the escalated session for this chat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string"}
+                }
+            }
+        }
+    })
+}
+
+/// Parse the `reason` argument for return_to_primary (free text, log-safe).
+pub fn parse_return_reason(arguments: &str) -> String {
+    let raw = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ') { c } else { '_' })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join("_");
+    if clean.is_empty() { "unspecified".into() } else { clean.chars().take(60).collect() }
+}
+
+/// Result of checking escalated turns for `return_to_primary`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReturnIntercept {
+    Return(String),
+    None,
+    Ignored,
+}
+
+/// Remove a `return_to_primary` call from `tool_calls` (no synthetic tool
+/// result is sent back) and report whether to route the turn to primary.
+pub fn intercept_return_call(
+    tool_calls: &mut Vec<ToolCall>,
+    on_escalated_turn: bool,
+    enabled: bool,
+) -> ReturnIntercept {
+    let mut found: Option<String> = None;
+    tool_calls.retain(|call| {
+        if call.function.name == RETURN_TO_PRIMARY_TOOL {
+            if found.is_none() {
+                found = Some(parse_return_reason(&call.function.arguments));
+            }
+            false
+        } else {
+            true
+        }
+    });
+    match found {
+        None => ReturnIntercept::None,
+        Some(reason) if on_escalated_turn && enabled => ReturnIntercept::Return(reason),
+        Some(_) => ReturnIntercept::Ignored,
+    }
+}
+
 /// Tool specs sent to the escalated model: only names in `forward_tools`, and
 /// never `escalate_reasoning`.
 pub fn forwarded_tools(available: &[Value], cfg: &EscalationConfig) -> Vec<Value> {
@@ -75,7 +143,7 @@ pub fn forwarded_tools(available: &[Value], cfg: &EscalationConfig) -> Vec<Value
         let Some(name) = spec.pointer("/function/name").and_then(|n| n.as_str()) else {
             continue;
         };
-        if name == ESCALATE_TOOL_NAME {
+        if name == ESCALATE_TOOL_NAME || name == RETURN_TO_PRIMARY_TOOL {
             continue;
         }
         if !cfg.forward_tools.iter().any(|t| t.trim() == name) {
@@ -86,6 +154,9 @@ pub fn forwarded_tools(available: &[Value], cfg: &EscalationConfig) -> Vec<Value
         }
         seen.push(name.to_string());
         out.push(spec.clone());
+    }
+    if cfg.supports_return_to_primary_tool {
+        out.push(return_to_primary_spec());
     }
     out
 }
@@ -120,7 +191,7 @@ pub fn host_of(base_url: &str) -> String {
 /// Bearer token for the escalation endpoint, read from the configured
 /// environment variable at request time. Unset or empty means no header.
 pub fn resolve_api_key(cfg: &EscalationConfig) -> Option<String> {
-    let name = cfg.api_key_env.trim();
+    let name = cfg.api_key_env.as_deref().unwrap_or("").trim();
     if name.is_empty() {
         return None;
     }
@@ -226,7 +297,7 @@ pub fn build_payload(
     if !clean_system.is_empty() {
         api.insert(0, json!({"role": "system", "content": clean_system}));
     }
-    let images_stripped = if cfg.supports_vision {
+    let images_stripped = if cfg.supports_images {
         0
     } else {
         strip_images(&mut api)
@@ -254,10 +325,17 @@ pub fn build_payload(
     }
     let effort = reasoning_effort.trim();
     if !effort.is_empty() {
-        if cfg.reasoning_effort_in_template_kwargs {
-            insert_template_kwarg(&mut payload, "reasoning_effort", json!(effort));
-        } else {
-            payload["reasoning_effort"] = json!(effort);
+        if let Some(param) = cfg
+            .reasoning_effort_param
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            if cfg.reasoning_effort_in_template_kwargs {
+                insert_template_kwarg(&mut payload, param, json!(effort));
+            } else {
+                payload[param] = json!(effort);
+            }
         }
     }
     let date = current_date.map(|d| d.trim()).filter(|d| !d.is_empty());
@@ -353,20 +431,20 @@ pub fn intercept_escalation_call(
     }
 }
 
-/// What to do when the escalation request failed.
+/// What to do when the escalation request failed before any output.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FallbackChoice {
-    /// Fall back to this local FLM model.
-    Local(String),
-    /// No fallback: show an actionable notice/retry.
+    /// Stay on the primary backend (the configured offline mode).
+    Primary,
+    /// No fallback: show an explicit notice and Retry only.
     None,
 }
 
 /// Fallback policy for an escalation failure. Only a failure before any text
 /// streamed is eligible (no automatic restart after partial output), at most
-/// one fallback per turn, and only when `fallback_local_model` is non-empty.
+/// one fallback per turn, and never in `error_only` mode.
 pub fn choose_fallback(
-    cfg: &EscalationConfig,
+    mode: crate::config::OfflineMode,
     kind: EscErrorKind,
     already_fallback: bool,
     partial: bool,
@@ -375,9 +453,8 @@ pub fn choose_fallback(
         kind,
         EscErrorKind::Unreachable | EscErrorKind::Http5xx | EscErrorKind::FirstTokenTimeout
     );
-    let model = cfg.fallback_local_model.trim();
-    if eligible && !already_fallback && !partial && !model.is_empty() {
-        FallbackChoice::Local(model.to_string())
+    if mode == crate::config::OfflineMode::StayOnPrimary && eligible && !already_fallback && !partial {
+        FallbackChoice::Primary
     } else {
         FallbackChoice::None
     }
@@ -392,19 +469,40 @@ pub fn error_kind_label(kind: EscErrorKind) -> &'static str {
         EscErrorKind::FirstTokenTimeout => "first_token_timeout",
         EscErrorKind::RequestTimeout => "request_timeout",
         EscErrorKind::StreamError => "stream_error",
+        EscErrorKind::StreamIdleTimeout => "stream_idle_timeout",
     }
 }
 
-/// Notice shown inline when escalation failed before any output.
-pub fn failure_notice(kind: EscErrorKind) -> &'static str {
+/// Notice shown inline when escalation failed before any output. Uses only the
+/// configured escalation label.
+pub fn failure_notice(escalation_label: &str, kind: EscErrorKind) -> String {
     match kind {
         EscErrorKind::Unreachable | EscErrorKind::Http5xx | EscErrorKind::FirstTokenTimeout => {
-            "Glimmer unreachable"
+            format!("{escalation_label} unreachable")
         }
-        EscErrorKind::RequestTimeout => "Glimmer timed out — partial answer kept",
-        EscErrorKind::Http4xx => "Glimmer rejected the request",
-        EscErrorKind::StreamError => "Glimmer stream ended early",
+        EscErrorKind::RequestTimeout => format!("{escalation_label} timed out"),
+        EscErrorKind::Http4xx => format!("{escalation_label} rejected the request"),
+        EscErrorKind::StreamError => format!("{escalation_label} stream ended early"),
+        EscErrorKind::StreamIdleTimeout => format!("{escalation_label} stream went silent"),
     }
+}
+
+/// Transparent offline notice: `<escalation_label> offline (<reason>) — answered on <primary_label>`.
+pub fn offline_notice(escalation_label: &str, reason: &str, primary_label: &str) -> String {
+    format!("{escalation_label} offline ({reason}) — answered on {primary_label}")
+}
+
+/// Notice appended when a stream failed after partial text was already shown.
+pub fn stream_interrupted_notice(escalation_label: &str, reason: &str) -> String {
+    format!("{escalation_label} stream interrupted ({reason})")
+}
+
+/// `escalation offline:` log line (no secrets).
+pub fn log_offline(reason: &str, fast_bypass: bool, failover_ms: f64, mode: &str) -> String {
+    format!(
+        "escalation offline: reason={} fast_bypass={fast_bypass} failover_ms={failover_ms:.0} mode={mode}",
+        if reason.trim().is_empty() { "unknown" } else { reason.trim() },
+    )
 }
 
 /// Truncation notice: the model spent the whole budget on reasoning and
@@ -452,20 +550,37 @@ pub fn pin_session(
     if cfg.pin_session_date && state.pinned_date.is_none() {
         state.pinned_date = Some(today.to_string());
     }
-    match effort_override.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
+    let effort_param = cfg
+        .reasoning_effort_param
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let default_effort = if cfg.reasoning_effort_levels.is_empty() {
+        String::new()
+    } else {
+        cfg.default_reasoning_effort.trim().to_string()
+    };
+    let effort = if effort_param.is_none() {
+        // No effort parameter configured: never inject one.
+        state.pinned_reasoning_effort = None;
+        String::new()
+    } else if let Some(e) = effort_override.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
         // An explicit override (truncation recovery) replaces the pinned effort.
-        Some(e) => state.pinned_reasoning_effort = Some(e),
-        None if state.pinned_reasoning_effort.is_none() => {
-            state.pinned_reasoning_effort = Some(cfg.reasoning_effort.trim().to_string());
+        state.pinned_reasoning_effort = Some(e.clone());
+        e
+    } else if cfg.pin_effort_per_session {
+        if state.pinned_reasoning_effort.is_none() {
+            state.pinned_reasoning_effort = Some(default_effort.clone());
         }
-        None => {}
-    }
+        state.pinned_reasoning_effort.clone().unwrap_or_default()
+    } else {
+        default_effort
+    };
     let date = if cfg.pin_session_date {
         state.pinned_date.clone()
     } else {
         None
     };
-    let effort = state.pinned_reasoning_effort.clone().unwrap_or_default();
     (date, effort)
 }
 
@@ -500,14 +615,23 @@ pub fn log_finish(
     completion_tokens: Option<u64>,
     tool_calls: usize,
     fallback: &str,
+    offline_reason: &str,
+    answered_by: &str,
 ) -> String {
     let num = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+    let tok = |s: &str, dash: &str| {
+        let t: String = s.split_whitespace().collect::<Vec<_>>().join("_");
+        let t: String = t.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
+        if t.trim_matches('_').is_empty() { dash.to_string() } else { t.trim_matches('_').to_string() }
+    };
     format!(
-        "escalation finish: finish_reason={} ttft_ms={ttft_ms:.0} total_ms={total_ms:.0} prompt_tokens={} cached_tokens={} completion_tokens={} tool_calls={tool_calls} fallback={fallback}",
+        "escalation finish: finish_reason={} ttft_ms={ttft_ms:.0} total_ms={total_ms:.0} prompt_tokens={} cached_tokens={} completion_tokens={} tool_calls={tool_calls} fallback={fallback} offline_reason={} answered_by={}",
         if finish_reason.trim().is_empty() { "-" } else { finish_reason.trim() },
         num(prompt_tokens),
         num(cached_tokens),
         num(completion_tokens),
+        tok(offline_reason, "none"),
+        tok(answered_by, "none"),
     )
 }
 
@@ -526,6 +650,8 @@ pub enum EscErrorKind {
     FirstTokenTimeout,
     /// Overall request or mid-stream idle timeout.
     RequestTimeout,
+    /// No stream activity within `stream_idle_timeout_ms` after output began.
+    StreamIdleTimeout,
     /// Connection failed or the stream ended without completion.
     StreamError,
 }
@@ -768,8 +894,10 @@ impl EscalationStream {
 #[derive(Clone)]
 pub struct EscalationClient {
     client: reqwest::Client,
-    base_url: String,
+    chat_url: String,
     api_key: Option<String>,
+    extra_headers: Vec<(String, String)>,
+    idle_timeout: Duration,
 }
 
 impl EscalationClient {
@@ -781,26 +909,44 @@ impl EscalationClient {
             .no_proxy()
             .build()
             .map_err(|e| format!("escalation HTTP client: {e}"))?;
-        Ok(Self {
+        Ok(Self::with_client(cfg, api_key, client))
+    }
+
+    /// Build around an existing pooled client (e.g. the breaker's cached-IP
+    /// client) so the hot path shares one connection pool per backend role.
+    pub fn with_client(cfg: &EscalationConfig, api_key: Option<String>, client: reqwest::Client) -> Self {
+        let extra_headers = cfg
+            .extra_headers
+            .iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        Self {
             client,
-            base_url: cfg.base_url.trim().trim_end_matches('/').to_string(),
+            chat_url: crate::config::escalation_chat_url(cfg),
             api_key,
-        })
+            extra_headers,
+            idle_timeout: Duration::from_millis(cfg.stream_idle_timeout_ms.max(50)),
+        }
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    fn chat_url(&self) -> String {
-        format!("{}/chat/completions", self.base_url)
+    pub fn chat_url(&self) -> &str {
+        &self.chat_url
     }
 
     fn post(&self, payload: &Value) -> reqwest::RequestBuilder {
         let mut req = self
             .client
-            .post(self.chat_url())
+            .post(&self.chat_url)
             .header(reqwest::header::CONTENT_TYPE, "application/json");
+        for (k, v) in &self.extra_headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                req = req.header(name, val);
+            }
+        }
         if let Some(key) = &self.api_key {
             if !key.trim().is_empty() {
                 req = req.bearer_auth(key.trim());
@@ -903,7 +1049,7 @@ impl EscalationClient {
             let idle_deadline = if ttft_ms.is_none() {
                 started + first_token_timeout
             } else {
-                last_activity + first_token_timeout
+                last_activity + self.idle_timeout
             };
             let wake = deadline.min(idle_deadline);
             let wait = wake.saturating_duration_since(now);
@@ -912,7 +1058,7 @@ impl EscalationClient {
                     let kind = if ttft_ms.is_none() {
                         EscErrorKind::FirstTokenTimeout
                     } else {
-                        EscErrorKind::RequestTimeout
+                        EscErrorKind::StreamIdleTimeout
                     };
                     emit(EscEvent::Error {
                         kind,
@@ -1016,8 +1162,9 @@ mod tests {
     // ---------------------------------------------------------- request translation
 
     #[test]
-    fn build_payload_translates_glimmer_parameters_and_pins_date() {
-        let cfg = EscalationConfig::default();
+    fn build_payload_translates_configured_parameters_and_pins_date() {
+        let mut cfg = EscalationConfig::default();
+        cfg.model = "mock-escalation".into();
         let msgs = vec![
             ChatMessage::user("earlier question"),
             ChatMessage::assistant("earlier answer"),
@@ -1034,7 +1181,7 @@ mod tests {
             VisionModel::Qwen35,
         );
         let v = &p.payload;
-        assert_eq!(v["model"], "muse-glimmer-1.5");
+        assert_eq!(v["model"], "mock-escalation");
         assert_eq!(v["temperature"], 1.0);
         assert_eq!(v["top_p"], 0.95);
         assert_eq!(v["top_k"], 64);
@@ -1052,14 +1199,15 @@ mod tests {
         assert!(!sys.to_lowercase().contains("escalate"));
         // Tools: only forward_tools, never escalate_reasoning.
         let names: Vec<&str> = v["tools"].as_array().unwrap().iter().map(name_of).collect();
-        assert_eq!(names.len(), 9);
-        for want in ["sympy", "math", "calculator", "web_search", "read_webpage", "search_arxiv", "read_arxiv", "search_files", "read_text_file"] {
+        // 9 forwarded tools + the return_to_primary escape hatch.
+        assert_eq!(names.len(), 10);
+        for want in ["sympy", "math", "calculator", "web_search", "read_webpage", "search_arxiv", "read_arxiv", "search_files", "read_text_file", "return_to_primary"] {
             assert!(names.contains(&want), "missing {want}");
         }
         assert!(!names.contains(&"escalate_reasoning"));
         assert!(!names.contains(&"open_url"));
         assert!(!names.contains(&"type_text"));
-        assert_eq!(p.tools_sent, 9);
+        assert_eq!(p.tools_sent, 10);
         assert_eq!(p.current_date.as_deref(), Some("2026-12-28"));
     }
 
@@ -1075,19 +1223,21 @@ mod tests {
 
     #[test]
     fn payload_strips_images_when_vision_is_disabled_and_keeps_them_when_enabled() {
-        let cfg = EscalationConfig::default(); // supports_vision = false
+        // Escalation accepts images unless the configured backend says otherwise.
+        let cfg = EscalationConfig::default();
+        assert!(cfg.supports_images);
         let msgs = vec![ChatMessage::user("look").with_images(vec![img(2560, 1600)])];
         let p = build_payload(&cfg, "high", 8192, None, &msgs, "sys", None, VisionModel::Qwen35);
-        assert_eq!(p.images_stripped, 1);
-        let content = &p.payload["messages"][1]["content"];
-        assert_eq!(content, "look");
-        assert!(!p.payload.to_string().contains("image_url"));
+        assert_eq!(p.images_stripped, 0);
+        assert!(p.payload.to_string().contains("image_url"));
 
         let mut cfg2 = cfg.clone();
-        cfg2.supports_vision = true;
+        cfg2.supports_images = false;
         let p2 = build_payload(&cfg2, "high", 8192, None, &msgs, "sys", None, VisionModel::Qwen35);
-        assert_eq!(p2.images_stripped, 0);
-        assert!(p2.payload.to_string().contains("image_url"));
+        assert_eq!(p2.images_stripped, 1);
+        let content = &p2.payload["messages"][1]["content"];
+        assert_eq!(content, "look");
+        assert!(!p2.payload.to_string().contains("image_url"));
     }
 
     #[test]
@@ -1117,7 +1267,7 @@ mod tests {
         assert!(!names.iter().any(|n| n == "escalate_reasoning"));
         // Validation refuses that configuration too.
         let mut c = crate::config::Config::default();
-        c.escalation.forward_tools.push("escalate_reasoning".into());
+        c.backends.escalation.forward_tools.push("escalate_reasoning".into());
         assert!(c.validate().iter().any(|e| e.contains("escalate_reasoning")));
     }
 
@@ -1163,6 +1313,74 @@ mod tests {
             function: crate::chat::FunctionCall { name: ESCALATE_TOOL_NAME.into(), arguments: r#"{"reason":"whatever"}"#.into() },
         }];
         assert_eq!(intercept_escalation_call(&mut bad, true, true, false), EscalationIntercept::Trigger("unsure".into()));
+    }
+
+    #[test]
+    fn return_to_primary_clears_sticky_state_and_keeps_other_calls() {
+        let spec = return_to_primary_spec();
+        assert_eq!(spec["function"]["name"], "return_to_primary");
+        let mut calls = vec![
+            ToolCall {
+                id: "r".into(),
+                kind: "function".into(),
+                function: crate::chat::FunctionCall {
+                    name: RETURN_TO_PRIMARY_TOOL.into(),
+                    arguments: r#"{"reason":"needs local desktop tools"}"#.into(),
+                },
+            },
+            ToolCall {
+                id: "s".into(),
+                kind: "function".into(),
+                function: crate::chat::FunctionCall { name: "sympy".into(), arguments: "{}".into() },
+            },
+        ];
+        // On an escalated turn with the tool enabled: return to primary.
+        assert_eq!(
+            intercept_return_call(&mut calls, true, true),
+            ReturnIntercept::Return("needs_local_desktop_tools".into())
+        );
+        // The control call is consumed; ordinary calls are untouched.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "sympy");
+
+        // Disabled or not on an escalated turn: ignored and consumed.
+        let mut calls = vec![ToolCall {
+            id: "r".into(),
+            kind: "function".into(),
+            function: crate::chat::FunctionCall {
+                name: RETURN_TO_PRIMARY_TOOL.into(),
+                arguments: r#"{"reason":"back"}"#.into(),
+            },
+        }];
+        assert_eq!(intercept_return_call(&mut calls, true, false), ReturnIntercept::Ignored);
+        assert!(calls.is_empty());
+        let mut calls = vec![ToolCall {
+            id: "r".into(),
+            kind: "function".into(),
+            function: crate::chat::FunctionCall {
+                name: RETURN_TO_PRIMARY_TOOL.into(),
+                arguments: "{}".into(),
+            },
+        }];
+        assert_eq!(intercept_return_call(&mut calls, false, true), ReturnIntercept::Ignored);
+        assert!(calls.is_empty());
+        // No call present.
+        let mut none = Vec::new();
+        assert_eq!(intercept_return_call(&mut none, true, true), ReturnIntercept::None);
+
+        // Returning clears sticky routing plus the pinned date/effort, so the
+        // next turn routes to the primary backend again.
+        let mut cfg = EscalationConfig::default();
+        cfg.enabled = true;
+        let mut st = EscalationState::default();
+        st.sticky = true;
+        pin_session(&mut st, &cfg, "2026-12-28", Some("high"));
+        assert_eq!(next_turn_route(&st, &cfg), TurnRoute::Escalated);
+        reset_session(&mut st);
+        assert_eq!(next_turn_route(&st, &cfg), TurnRoute::Local);
+        assert!(!st.sticky);
+        assert!(st.pinned_date.is_none());
+        assert!(st.pinned_reasoning_effort.is_none());
     }
 
     #[test]
@@ -1293,7 +1511,8 @@ mod tests {
 
     #[test]
     fn sticky_routing_survives_follow_up_turns_until_reset() {
-        let cfg = EscalationConfig::default();
+        let mut cfg = EscalationConfig::default();
+        cfg.enabled = true;
         let mut st = EscalationState::default();
         assert_eq!(next_turn_route(&st, &cfg), TurnRoute::Local);
         st.sticky = true;
@@ -1318,7 +1537,7 @@ mod tests {
         assert_eq!(effort, "high");
         // Next day / changed config: still the pinned session values.
         let mut cfg2 = cfg.clone();
-        cfg2.reasoning_effort = "low".into();
+        cfg2.default_reasoning_effort = "low".into();
         let (date2, effort2) = pin_session(&mut st, &cfg2, "2026-12-29", None);
         assert_eq!(date2.as_deref(), Some("2026-12-28"));
         assert_eq!(effort2, "high");
@@ -1334,28 +1553,45 @@ mod tests {
 
     #[test]
     fn fallback_policy_only_falls_back_before_partial_output_and_once() {
-        let cfg = EscalationConfig::default();
+        use crate::config::OfflineMode;
+        // stay_on_primary: pre-output network/5xx/first-token failures resolve
+        // to the primary backend.
         assert_eq!(
-            choose_fallback(&cfg, EscErrorKind::Unreachable, false, false),
-            FallbackChoice::Local("qwen3.5-dflash2:9b".into())
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::Unreachable, false, false),
+            FallbackChoice::Primary
         );
         assert_eq!(
-            choose_fallback(&cfg, EscErrorKind::Http5xx, false, false),
-            FallbackChoice::Local("qwen3.5-dflash2:9b".into())
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::Http5xx, false, false),
+            FallbackChoice::Primary
         );
         assert_eq!(
-            choose_fallback(&cfg, EscErrorKind::FirstTokenTimeout, false, false),
-            FallbackChoice::Local("qwen3.5-dflash2:9b".into())
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::FirstTokenTimeout, false, false),
+            FallbackChoice::Primary
         );
         // No fallback after partial text streamed.
-        assert_eq!(choose_fallback(&cfg, EscErrorKind::RequestTimeout, false, true), FallbackChoice::None);
-        assert_eq!(choose_fallback(&cfg, EscErrorKind::StreamError, false, true), FallbackChoice::None);
+        assert_eq!(
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::RequestTimeout, false, true),
+            FallbackChoice::None
+        );
+        assert_eq!(
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::StreamError, false, true),
+            FallbackChoice::None
+        );
         // No fallback loop.
-        assert_eq!(choose_fallback(&cfg, EscErrorKind::Unreachable, true, false), FallbackChoice::None);
-        // Empty fallback model: no fallback.
-        let mut cfg2 = cfg.clone();
-        cfg2.fallback_local_model = String::new();
-        assert_eq!(choose_fallback(&cfg2, EscErrorKind::Unreachable, false, false), FallbackChoice::None);
+        assert_eq!(
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::Unreachable, true, false),
+            FallbackChoice::None
+        );
+        // Client-side rejection never falls over.
+        assert_eq!(
+            choose_fallback(OfflineMode::StayOnPrimary, EscErrorKind::Http4xx, false, false),
+            FallbackChoice::None
+        );
+        // error_only: explicit notice + Retry only, never another backend.
+        assert_eq!(
+            choose_fallback(OfflineMode::ErrorOnly, EscErrorKind::Unreachable, false, false),
+            FallbackChoice::None
+        );
     }
 
     // ---------------------------------------------------------- logs
@@ -1364,23 +1600,25 @@ mod tests {
     fn log_lines_match_the_required_format_and_omit_secrets() {
         let t = log_trigger("auto", "statics_physics", true);
         assert_eq!(t, "escalation trigger: source=auto reason=statics_physics session_sticky=true");
-        let tgt = log_target("richard-llm:8001", "muse-glimmer-1.5", "high", 8192, 9, 0, Some("2026-12-28"));
+        let tgt = log_target("192.0.2.10:8001", "mock-escalation", "high", 8192, 9, 0, Some("2026-12-28"));
         assert_eq!(
             tgt,
-            "escalation target: host=richard-llm:8001 model=muse-glimmer-1.5 reasoning_effort=high max_tokens=8192 tools=9 images=0 current_date=2026-12-28"
+            "escalation target: host=192.0.2.10:8001 model=mock-escalation reasoning_effort=high max_tokens=8192 tools=9 images=0 current_date=2026-12-28"
         );
-        let fin = log_finish("stop", 1234.4, 5678.9, Some(1200), Some(800), Some(321), 2, "none");
+        let fin = log_finish("stop", 1234.4, 5678.9, Some(1200), Some(800), Some(321), 2, "none", "none", "mock-escalation");
         assert_eq!(
             fin,
-            "escalation finish: finish_reason=stop ttft_ms=1234 total_ms=5679 prompt_tokens=1200 cached_tokens=800 completion_tokens=321 tool_calls=2 fallback=none"
+            "escalation finish: finish_reason=stop ttft_ms=1234 total_ms=5679 prompt_tokens=1200 cached_tokens=800 completion_tokens=321 tool_calls=2 fallback=none offline_reason=none answered_by=mock-escalation"
         );
-        let fb = log_finish("unreachable", 0.0, 2500.0, None, None, None, 0, "local_qwen");
-        assert!(fb.contains("fallback=local_qwen"));
+        let fb = log_finish("unreachable", 0.0, 2500.0, None, None, None, 0, "primary", "unreachable", "mock-primary");
+        assert!(fb.contains("fallback=primary"));
+        assert!(fb.contains("offline_reason=unreachable"));
+        assert!(fb.contains("answered_by=mock-primary"));
         // host_of and a secret never appear in any log helper.
-        assert_eq!(host_of("http://richard-llm:8001/v1"), "richard-llm:8001");
+        assert_eq!(host_of("http://192.0.2.10:8001/v1"), "192.0.2.10:8001");
         assert_eq!(host_of("https://example.test:443/v1"), "example.test:443");
         let mut cfg = EscalationConfig::default();
-        cfg.api_key_env = "SOME_SECRET_ENV".into();
+        cfg.api_key_env = Some("SOME_SECRET_ENV".into());
         let everything = format!("{t} {tgt} {fin} {fb}");
         assert!(!everything.contains("SOME_SECRET_ENV"));
         assert!(!everything.to_lowercase().contains("authorization"));
@@ -1567,19 +1805,25 @@ mod tests {
         unsafe { std::env::set_var(var, "shhh-secret-value"); }
         let mut cfg = EscalationConfig::default();
         cfg.base_url = format!("http://{addr}/v1");
-        cfg.api_key_env = var.into();
+        cfg.api_key_env = Some(var.into());
         let key = resolve_api_key(&cfg);
         assert_eq!(key.as_deref(), Some("shhh-secret-value"));
+        // Extra headers come only from config: configure one and see it sent.
+        cfg.extra_headers.insert("X-Test-Priority".into(), "1".into());
         let client = EscalationClient::new(&cfg, key).unwrap();
         let _ = esc_stream(&client, &json!({"model":"m"}), 3000, 5000);
         let req = rx.recv().unwrap();
         assert!(req.to_ascii_lowercase().contains("authorization: bearer shhh-secret-value"), "request headers: {req}");
+        assert!(
+            req.to_ascii_lowercase().contains("x-test-priority: 1"),
+            "configured extra header must be sent: {req}"
+        );
         handle.join().unwrap();
         unsafe { std::env::remove_var(var); }
 
         // Unset / empty env var -> no Authorization header and no key.
         let mut cfg2 = EscalationConfig::default();
-        cfg2.api_key_env = "SACCADE_ESCALATION_DEFINITELY_UNSET".into();
+        cfg2.api_key_env = Some("SACCADE_ESCALATION_DEFINITELY_UNSET".into());
         assert_eq!(resolve_api_key(&cfg2), None);
         let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr2 = listener2.local_addr().unwrap();
