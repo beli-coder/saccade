@@ -31,6 +31,7 @@ pub mod shortcuts;
 pub mod sse;
 pub mod store;
 pub mod stream;
+pub mod tool_loop;
 pub mod tools;
 pub mod trace;
 pub mod update;

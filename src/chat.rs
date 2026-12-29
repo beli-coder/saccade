@@ -694,6 +694,37 @@ pub fn strip_trailing_placeholders(messages: &mut Vec<ChatMessage>) {
     }
 }
 
+/// Brief user-turn instruction appended when the tool-call budget is spent or
+/// a stuck tool loop is stopped. The request that follows is sent with tools
+/// omitted so the model has to finish from the tool results it already has.
+pub const FINAL_SYNTHESIS_PROMPT: &str = "Tool use is now closed for this turn. Answer the user's question from the tool results already in the conversation. Do not request any more tools. Clearly separate what is verified by the tool results from anything you could not verify.";
+
+/// Notice shown when the configured tool-round cap was reached.
+pub fn tool_round_limit_notice(rounds: usize) -> String {
+    format!("Stopped after {rounds} tool rounds.")
+}
+
+/// Notice shown when identical failing tool calls stopped the loop early.
+pub fn repeated_tool_failure_notice(tool: &str, repeats: usize) -> String {
+    format!("Stopped early after {repeats} identical failures of `{tool}`.")
+}
+
+/// Plain-text composition of an answer and its optional inline notice.
+///
+/// The notice is always its own block separated by a blank line; it is never
+/// glued directly onto the assistant's sentence. Empty content yields the
+/// notice alone.
+pub fn compose_with_notice(content: &str, notice: Option<&str>) -> String {
+    let content = content.trim_end();
+    let notice = notice.map(str::trim).filter(|n| !n.is_empty());
+    match (content.is_empty(), notice) {
+        (true, Some(n)) => n.to_string(),
+        (true, None) => String::new(),
+        (false, Some(n)) => format!("{content}\n\n{n}"),
+        (false, None) => content.to_string(),
+    }
+}
+
 /// Tokens kept free for chat-template overhead, token-estimate error and
 /// framing, in addition to the answer budget.
 pub const REQUEST_SAFETY_TOKENS: u32 = 192;
@@ -1233,5 +1264,24 @@ mod tests {
         assert!(e.user_tokens > estimate_tokens_text("hello"));
         assert_eq!(e.history_tokens, 0);
         assert!(e.total_est_tokens >= e.system_tokens + e.user_tokens);
+    }
+
+    #[test]
+    fn notice_is_separated_from_answer_text_on_its_own_line() {
+        let notice = tool_round_limit_notice(12);
+        assert_eq!(notice, "Stopped after 12 tool rounds.");
+        let answer = "The force acts along the block's diagonal.";
+        let composed = compose_with_notice(answer, Some(&notice));
+        assert_eq!(
+            composed,
+            "The force acts along the block's diagonal.\n\nStopped after 12 tool rounds."
+        );
+        assert!(!composed.contains(&format!("{answer}{notice}")), "notice must not be glued to the answer");
+        assert_eq!(compose_with_notice("", Some(&notice)), notice);
+        assert_eq!(compose_with_notice(answer, None), answer);
+        let early = repeated_tool_failure_notice("open_path", 3);
+        assert!(early.contains("3 identical failures"));
+        assert!(early.contains("open_path"));
+        assert!(compose_with_notice("partial", Some(&early)).starts_with("partial\n\n"));
     }
 }

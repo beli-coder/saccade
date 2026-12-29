@@ -179,7 +179,7 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 13;
+pub const CONFIG_VERSION: u32 = 14;
 
 /// The 9-name `forward_tools` default shipped through config v12. It omitted
 /// several real primary tools, so v13 clears it to "all non-routing tools".
@@ -369,6 +369,17 @@ impl Config {
             }
             self.version = 13;
         }
+        if self.version < 14 {
+            // Version 13 -> 14: the tool-round cap moved out of the code (old
+            // hard-coded limit 4) into `tools.max_tool_rounds` (new default
+            // 12), and `tools.max_repeat_tool_failures` (default 3) was added.
+            // A file that carried the old numeric limit 4 is upgraded; any
+            // other explicit value survives.
+            if self.tools.max_tool_rounds == 4 {
+                self.tools.max_tool_rounds = 12;
+            }
+            self.version = 14;
+        }
         if self.version < 12 {
             // Version 11 -> 12: backend roles (`backends.primary`,
             // `backends.escalation`), `routing` (tiers, breaker, decision gate,
@@ -555,6 +566,12 @@ impl Config {
         }
         if !(250..=5000).contains(&self.research.min_interval_ms) {
             errs.push("research.min_interval_ms must be between 250 and 5000".into());
+        }
+        if !(1..=64).contains(&self.tools.max_tool_rounds) {
+            errs.push("tools.max_tool_rounds must be between 1 and 64".into());
+        }
+        if !(2..=20).contains(&self.tools.max_repeat_tool_failures) {
+            errs.push("tools.max_repeat_tool_failures must be between 2 and 20".into());
         }
         let esc = &self.backends.escalation;
         if let Some(w) = env_var_name_warning(esc.api_key_env.as_deref().unwrap_or("")) {
@@ -1491,6 +1508,13 @@ pub struct ToolsConfig {
     /// one fenced block) is exactly one call naming an advertised tool;
     /// normal prose never runs.
     pub plaintext_tool_fallback: bool,
+    /// Maximum tool rounds in one user turn (shared by primary, escalation and
+    /// web-research chaining). When the cap is reached the next request is one
+    /// final answer with tools omitted.
+    pub max_tool_rounds: usize,
+    /// Stop a tool loop early once the same failing `(tool, args, error)`
+    /// signature has occurred this many times in the turn.
+    pub max_repeat_tool_failures: usize,
 }
 
 impl Default for ToolsConfig {
@@ -1501,6 +1525,8 @@ impl Default for ToolsConfig {
             python_path: String::new(),
             sympy_timeout_s: 15,
             plaintext_tool_fallback: true,
+            max_tool_rounds: 12,
+            max_repeat_tool_failures: 3,
         }
     }
 }
@@ -1708,6 +1734,37 @@ mod tests {
         custom.migrate();
         assert_eq!(custom.backends.escalation.history_cap, 8000);
         assert_eq!(custom.backends.escalation.forward_tools, vec!["calculator".to_string(), "web_search".to_string()]);
+    }
+
+    #[test]
+    fn tool_round_cap_defaults_to_twelve_and_migrates_old_four() {
+        let cfg = Config::default();
+        assert_eq!(cfg.tools.max_tool_rounds, 12);
+        assert_eq!(cfg.tools.max_repeat_tool_failures, 3);
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+
+        // A v13 file that carried the old hard-coded limit explicitly is
+        // upgraded; an explicit other value survives.
+        let mut old = Config::default();
+        old.version = 13;
+        old.tools.max_tool_rounds = 4;
+        old.migrate();
+        assert_eq!(old.version, CONFIG_VERSION);
+        assert_eq!(old.tools.max_tool_rounds, 12);
+
+        let mut custom = Config::default();
+        custom.version = 13;
+        custom.tools.max_tool_rounds = 7;
+        custom.migrate();
+        assert_eq!(custom.tools.max_tool_rounds, 7);
+
+        // The field round-trips through TOML and is validated.
+        let mut bad = Config::default();
+        bad.tools.max_tool_rounds = 0;
+        bad.tools.max_repeat_tool_failures = 1;
+        let errs = bad.validate().join(" | ");
+        assert!(errs.contains("tools.max_tool_rounds"));
+        assert!(errs.contains("tools.max_repeat_tool_failures"));
     }
 
     #[test]

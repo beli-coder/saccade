@@ -33,6 +33,7 @@ use crate::secrets;
 use crate::store::ConversationStore;
 use crate::stream::{TextUpdate, apply as apply_text_update};
 use crate::tools::{self, ToolContext};
+use crate::tool_loop::{self, FailureSignature, RepeatFailureGuard, ToolLoopStep};
 use crate::trace::{self, GateTrace, RoutingTrace};
 use crate::{flm, update};
 
@@ -41,7 +42,6 @@ pub const API_KEY_SECRET: &str = "backend_api_key";
 /// Key under which the optional escalation bearer token is stored.
 pub const ESCALATION_API_KEY_SECRET: &str = "escalation_api_key";
 const INPUT_ID: &str = "saccade-input";
-const MAX_TOOL_ROUNDS: usize = 4;
 const MAX_ATTACHMENTS: usize = 4;
 /// Sent automatically by the "solve this problem" hotkey together with the
 /// captured screenshot.
@@ -594,6 +594,18 @@ struct SaccadeApp {
     /// window can step aside while the text is typed into the selected box.
     pending_type: Option<PendingType>,
     tool_round: usize,
+    /// True while the single final no-tool synthesis request is in flight.
+    synthesis_turn: bool,
+    /// Notice (own line under the answer) for a capped or early-stopped loop.
+    synthesis_notice: Option<String>,
+    /// Signature context `(tool name, arguments)` for the tool currently
+    /// executing, used when its result comes back as an error.
+    active_tool: Option<(String, String)>,
+    /// Stuck-loop guard for repeated identical failing tool calls in this turn.
+    tool_failure_guard: RepeatFailureGuard,
+    /// Set by the failure guard so the dispatch loop starts final synthesis
+    /// instead of another tool-capable request: `(notice, log reason)`.
+    pending_loop_stop: Option<(String, String)>,
     prev_window: Option<isize>,
     /// Window the user was looking at when Saccade last opened (or the last
     /// foreign foreground window), used to target screenshots. Cleared when a
@@ -833,6 +845,11 @@ impl SaccadeApp {
             pending_screen_capture: None,
             pending_type: None,
             tool_round: 0,
+            synthesis_turn: false,
+            synthesis_notice: None,
+            active_tool: None,
+            tool_failure_guard: RepeatFailureGuard::default(),
+            pending_loop_stop: None,
             prev_window: None,
             capture_hint: None,
             quitting: false,
@@ -1606,11 +1623,16 @@ impl SaccadeApp {
                     self.last_tps = Some(t);
                 }
                 let idx = self.stream_msg.take();
+                // The final synthesis request carries no tools; any stray call
+                // the backend still emits is ignored so the turn can finish.
+                if self.synthesis_turn {
+                    tool_calls.clear();
+                }
                 // Some local models write a tool call as plain JSON text instead
                 // of a structured tool_calls entry. Recover an exact, whole-message
                 // JSON object whose keys/required fields match an advertised tool
                 // and run it through the normal tool path.
-                if tool_calls.is_empty() && self.config.tools.enabled {
+                if tool_calls.is_empty() && self.config.tools.enabled && !self.synthesis_turn {
                     if let Some(idx) = idx {
                         let content = self
                             .conv
@@ -1771,7 +1793,7 @@ impl SaccadeApp {
                 } else {
                     self.status = finish_reason.clone();
                 }
-                if tool_calls.is_empty() || !self.config.tools.enabled {
+                if tool_calls.is_empty() || !self.config.tools.enabled || self.synthesis_turn {
                     self.finish_tool_turn_without_request();
                     self.finish_turn();
                 } else {
@@ -1839,6 +1861,11 @@ impl SaccadeApp {
                 response_model,
             } => {
                 let idx = self.stream_msg.take();
+                // Final synthesis runs with tools omitted; never route stray
+                // calls onward or hand the turn back.
+                if self.synthesis_turn {
+                    tool_calls.clear();
+                }
                 // Reversible routing: the escalated model can hand the turn back
                 // to the primary backend. Clear sticky/pinned state and re-ask
                 // the raw user turn on primary.
@@ -1940,7 +1967,7 @@ impl SaccadeApp {
                 } else {
                     self.status = finish_reason.clone();
                 }
-                if tool_calls.is_empty() || !self.config.tools.enabled {
+                if tool_calls.is_empty() || !self.config.tools.enabled || self.synthesis_turn {
                     self.finish_turn();
                 } else {
                     self.tool_turn = Some(ToolTurnTiming {
@@ -2346,7 +2373,7 @@ impl SaccadeApp {
         self.input.clear();
         self.focus_input = true;
         self.error = None;
-        self.tool_round = 0;
+        self.reset_tool_loop();
         self.queued_tools.clear();
         self.pending_confirm = None;
         self.awaiting_async_tool = None;
@@ -2502,7 +2529,7 @@ impl SaccadeApp {
             .as_ref()
             .and_then(|o| o.max_tokens)
             .unwrap_or(cfg.max_tokens);
-        let tools_enabled = self.config.tools.enabled;
+        let tools_enabled = self.config.tools.enabled && !self.synthesis_turn;
         let all_specs: Option<Vec<Value>> = if tools_enabled {
             let mut specs = tools::specs_for(&self.config.tools);
             if self.config.research.mode != config::SearchMode::Offline {
@@ -2512,11 +2539,15 @@ impl SaccadeApp {
         } else {
             None
         };
-        let system_prompt = crate::chat::build_system_prompt(
+        let mut system_prompt = crate::chat::build_system_prompt(
             &self.config.system_prompt,
             tools_enabled,
-            self.config.research.mode,
+            if tools_enabled { self.config.research.mode } else { config::SearchMode::Offline },
         );
+        if self.synthesis_turn {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(crate::chat::FINAL_SYNTHESIS_PROMPT);
+        }
         let t_esc_build = Instant::now();
         let vision = VisionModel::for_model(&cfg.model, self.config.screenshot.image_max_tokens);
         let pl = escalation::build_payload(
@@ -2575,14 +2606,14 @@ impl SaccadeApp {
             m.source = Some(esc_label.clone());
             m.retryable = false;
             m.trace = Some(tr.clone());
-            m.notice = if pl.images_stripped > 0 {
+            m.notice = self.synthesis_notice.clone().or_else(|| if pl.images_stripped > 0 {
                 Some(format!(
                     "Vision escalation is disabled: {} image(s) were not sent to {}.",
                     pl.images_stripped, esc_label
                 ))
             } else {
                 None
-            };
+            });
         }
         self.stream_msg = Some(idx);
         // Harness overhead for an escalated turn: everything on the UI thread
@@ -2686,10 +2717,11 @@ impl SaccadeApp {
         }
         let (think_param, think_on, think_off, reasoning) = b.thinking_request(lr.force_think);
         let max_tokens = lr.max_tokens_override.unwrap_or(b.max_tokens);
-        let tools_enabled = self.config.tools.enabled;
+        let tools_enabled = self.config.tools.enabled && !self.synthesis_turn;
         // Pre-serialized tier blobs: O(1) Arc attach, byte-for-byte prefix cache.
         let tiers = self.tool_tiers();
-        let include_escalate = !lr.suppress_escalate_tool && self.config.backends.escalation.enabled;
+        let include_escalate =
+            !self.synthesis_turn && !lr.suppress_escalate_tool && self.config.backends.escalation.enabled;
         let tool_specs: Option<Arc<Vec<Value>>> = if tools_enabled {
             Some(tiers.specs_for_turn(lr.tier, include_escalate))
         } else {
@@ -2707,11 +2739,15 @@ impl SaccadeApp {
                 logging::info(&format!("tool-call arguments sanitized: repaired={fixed}"));
             }
         }
-        let system_prompt = crate::chat::build_system_prompt(
+        let mut system_prompt = crate::chat::build_system_prompt(
             &self.config.system_prompt,
             tools_enabled,
-            self.config.research.mode,
+            if tools_enabled { self.config.research.mode } else { config::SearchMode::Offline },
         );
+        if self.synthesis_turn {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(crate::chat::FINAL_SYNTHESIS_PROMPT);
+        }
         // Effective temperature follows the same thinking flag that selects
         // the serialized toggle (think=false pairs with `temperature`).
         let temperature = b.effective_temperature(reasoning);
@@ -2881,7 +2917,7 @@ impl SaccadeApp {
         {
             let m = &mut self.conv.messages[idx];
             m.source = lr.tag.clone();
-            m.notice = lr.notice.clone();
+            m.notice = self.synthesis_notice.clone().or_else(|| lr.notice.clone());
             m.trace = Some(tr);
         }
         self.stream_msg = Some(idx);
@@ -2985,6 +3021,10 @@ impl SaccadeApp {
         }
         self.escalation_turn = None;
         self.escalation_partial = false;
+        self.synthesis_turn = false;
+        self.synthesis_notice = None;
+        self.active_tool = None;
+        self.pending_loop_stop = None;
         self.busy = false;
         self.status = Some("Stopped.".into());
         self.save_conversation();
@@ -2996,6 +3036,10 @@ impl SaccadeApp {
         self.busy = false;
         self.stream_abort = None;
         self.escalation_turn = None;
+        self.synthesis_turn = false;
+        self.synthesis_notice = None;
+        self.active_tool = None;
+        self.pending_loop_stop = None;
         // Sticky chats keep routing to the escalated model; everything else
         // returns to the normal local model for the next turn.
         let sticky = self.config.backends.escalation.enabled
@@ -3032,7 +3076,7 @@ impl SaccadeApp {
             return;
         }
         self.turn_clock.restart();
-        self.tool_round = 0;
+        self.reset_tool_loop();
         self.set_gate_skipped("manual_retry");
         self.push_turn_hop("primary -> primary(full) (reason=manual_retry)");
         self.route = Route::Local(LocalRoute {
@@ -3053,7 +3097,7 @@ impl SaccadeApp {
             return;
         }
         self.turn_clock.restart();
-        self.tool_round = 0;
+        self.reset_tool_loop();
         escalation::reset_session(&mut self.conv.escalation);
         self.set_gate_skipped("manual_retry");
         self.push_turn_hop("escalation -> primary (reason=manual_retry)");
@@ -3091,7 +3135,7 @@ impl SaccadeApp {
         self.stream_msg = None;
         self.stream_abort = None;
         self.tool_turn = None;
-        self.tool_round = 0;
+        self.reset_tool_loop();
         self.queued_tools.clear();
         self.pending_confirm = None;
         self.awaiting_async_tool = None;
@@ -3123,6 +3167,40 @@ impl SaccadeApp {
 
     // ----------------------------------------------------------------- tools
 
+    /// Start a fresh tool loop for a new user turn or manual retry.
+    fn reset_tool_loop(&mut self) {
+        self.tool_round = 0;
+        self.synthesis_turn = false;
+        self.synthesis_notice = None;
+        self.active_tool = None;
+        self.pending_loop_stop = None;
+        self.tool_failure_guard =
+            RepeatFailureGuard::new(self.config.tools.max_repeat_tool_failures);
+    }
+
+    /// Finish the turn with one request that carries no tools: the instruction
+    /// asks the model to answer from the tool results already collected and to
+    /// flag anything unverified. The notice is shown on its own line under the
+    /// answer, never glued to the assistant text.
+    fn begin_final_synthesis(&mut self, ctx: &egui::Context, notice: String, log_reason: &str) {
+        if self.synthesis_turn {
+            return;
+        }
+        self.synthesis_turn = true;
+        self.synthesis_notice = Some(notice.clone());
+        self.status = Some(notice);
+        self.queued_tools.clear();
+        crate::chat::strip_trailing_placeholders(&mut self.conv.messages);
+        logging::info(&format!(
+            "tool loop: final synthesis without tools reason={log_reason}"
+        ));
+        self.turn_clock.restart();
+        self.error = None;
+        self.tool_turn = None;
+        self.start_request(ctx);
+    }
+
+
     fn process_tools(&mut self, ctx: &egui::Context) {
         if self.tool_dispatch_active {
             // A synchronous tool finished inline and called back into
@@ -3138,11 +3216,26 @@ impl SaccadeApp {
             }
             let Some(call) = self.queued_tools.pop_front() else {
                 self.tool_dispatch_active = false;
-                if self.tool_round < MAX_TOOL_ROUNDS {
-                    self.start_request(ctx);
-                } else {
-                    self.status = Some(format!("Stopped after {MAX_TOOL_ROUNDS} tool rounds."));
-                    self.finish_turn();
+                if let Some((notice, reason)) = self.pending_loop_stop.take() {
+                    self.begin_final_synthesis(ctx, notice, &reason);
+                    return;
+                }
+                let max_rounds = self.config.tools.max_tool_rounds;
+                match tool_loop::after_tool_queue_empty(
+                    self.tool_round,
+                    max_rounds,
+                    self.synthesis_turn,
+                ) {
+                    ToolLoopStep::ContinueWithTools => self.start_request(ctx),
+                    ToolLoopStep::FinalSynthesis => {
+                        let notice = crate::chat::tool_round_limit_notice(max_rounds);
+                        let reason = format!("tool_round_limit rounds={max_rounds}");
+                        self.begin_final_synthesis(ctx, notice, &reason);
+                    }
+                    ToolLoopStep::Finish => {
+                        self.finish_tool_turn_without_request();
+                        self.finish_turn();
+                    }
                 }
                 return;
             };
@@ -3158,6 +3251,7 @@ impl SaccadeApp {
     fn run_tool(&mut self, call: ToolCall, ctx: &egui::Context) {
         let name = call.function.name.clone();
         let args = call.function.arguments.clone();
+        self.active_tool = Some((name.clone(), args.clone()));
         // parse/validate step of the turnaround measurement (argument JSON).
         if let Some(tt) = self.tool_turn.as_mut() {
             let t_parse = Instant::now();
@@ -3333,17 +3427,45 @@ impl SaccadeApp {
         images: Vec<ImageAttachment>,
         ctx: &egui::Context,
     ) {
+        let failed = result.is_err();
         let content = match result {
             Ok(text) => text,
             Err(e) => format!("Tool error: {e}"),
         };
+        let active = self.active_tool.take();
         crate::citations::collect_sources(&content, &mut self.sources);
         let msg = if images.is_empty() {
-            ChatMessage::tool(id, content)
+            ChatMessage::tool(id, content.clone())
         } else {
-            ChatMessage::tool(id, content).with_images(images)
+            ChatMessage::tool(id, content.clone()).with_images(images)
         };
         self.conv.push(msg);
+        if failed {
+            if let Some((name, args)) = active {
+                let signature = FailureSignature::new(&name, &args, &content);
+                if let Some(stop) = self.tool_failure_guard.record(signature) {
+                    let notice = crate::chat::repeated_tool_failure_notice(
+                        &stop.signature.tool,
+                        stop.repeats,
+                    );
+                    let reason = format!(
+                        "repeated_tool_failure tool={} repeats={}",
+                        stop.signature.tool, stop.repeats
+                    );
+                    // Every remaining call of this round still needs a tool
+                    // result so no assistant tool_call is left unanswered.
+                    let skip = format!(
+                        "Tool skipped: repeated identical failures of `{}` stopped the tool loop.",
+                        stop.signature.tool
+                    );
+                    let queued: Vec<ToolCall> = self.queued_tools.drain(..).collect();
+                    for call in queued {
+                        self.conv.push(ChatMessage::tool(call.id, skip.clone()));
+                    }
+                    self.pending_loop_stop = Some((notice, reason));
+                }
+            }
+        }
         self.process_tools(ctx);
     }
 
@@ -3355,6 +3477,7 @@ impl SaccadeApp {
 
     fn deny_tool(&mut self, ctx: &egui::Context) {
         if let Some(call) = self.pending_confirm.take() {
+            self.active_tool = Some((call.function.name.clone(), call.function.arguments.clone()));
             self.finish_tool(
                 call.id.clone(),
                 Err("Denied by the user. Do not retry this call.".into()),
