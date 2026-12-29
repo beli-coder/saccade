@@ -1107,7 +1107,24 @@ impl EscalationClient {
         payload: &Value,
         first_token_timeout: Duration,
         request_timeout: Duration,
+        emit: F,
+    ) where
+        F: FnMut(EscEvent) + Send,
+    {
+        let mut capture = crate::provider::WireCapture::default();
+        self.stream_chat_capture(payload, first_token_timeout, request_timeout, emit, &mut capture)
+            .await;
+    }
+
+    /// Like [`EscalationClient::stream_chat`], additionally recording raw SSE
+    /// payloads and any untruncated HTTP error body into `capture`.
+    pub async fn stream_chat_capture<F>(
+        &self,
+        payload: &Value,
+        first_token_timeout: Duration,
+        request_timeout: Duration,
         mut emit: F,
+        capture: &mut crate::provider::WireCapture,
     ) where
         F: FnMut(EscEvent) + Send,
     {
@@ -1144,10 +1161,12 @@ impl EscalationClient {
             };
             let status = resp.status();
             if status.is_success() {
-                self.consume(resp, started, deadline, first_token_timeout, emit).await;
+                self.consume(resp, started, deadline, first_token_timeout, emit, capture).await;
                 return;
             }
             let body = resp.text().await.unwrap_or_default();
+            capture.http_status = Some(status.as_u16());
+            capture.http_error_body = Some(body.clone());
             let lower = body.to_ascii_lowercase();
             // Backend rejects unknown sampling fields: retry once without top_k.
             if status.as_u16() == 400
@@ -1189,6 +1208,7 @@ impl EscalationClient {
         deadline: Instant,
         first_token_timeout: Duration,
         mut emit: F,
+        capture: &mut crate::provider::WireCapture,
     ) where
         F: FnMut(EscEvent) + Send,
     {
@@ -1231,6 +1251,7 @@ impl EscalationClient {
             };
             last_activity = Instant::now();
             for payload in decoder.feed(&next) {
+                capture.raw_sse.push(payload.clone());
                 for mut ev in stream.feed_payload(&payload) {
                     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     match &mut ev {
@@ -1263,6 +1284,7 @@ impl EscalationClient {
 
         // Clean EOF: flush any unterminated final event.
         for payload in decoder.finish() {
+            capture.raw_sse.push(payload.clone());
             for mut ev in stream.feed_payload(&payload) {
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 if let EscEvent::Finished { ttft_ms: t, total_ms, .. } = &mut ev {
@@ -1903,7 +1925,7 @@ TOOLS ARE ENABLED. escalate_reasoning is available.", Some(&full_tools()), Visio
 
         let mut cfg_off = cfg.clone();
         cfg_off.sticky_after_escalation = false;
-        let mut st2 = EscalationState { sticky: true, ..Default::default() };
+        let st2 = EscalationState { sticky: true, ..Default::default() };
         assert_eq!(next_turn_route(&st2, &cfg_off), TurnRoute::Local);
     }
 

@@ -221,19 +221,27 @@ pub fn build_state(cfg: &DecisionConfig, messages: &[ChatMessage]) -> String {
 /// Image payloads eligible for the gate: PNG/JPEG/WebP with base64 data. Other
 /// image types are skipped cleanly. `images` are already-cached data URLs; the
 /// caller builds them once per attachment.
-pub fn gate_media(cfg: &DecisionConfig, images: &[ImageAttachment]) -> Vec<Value> {
+/// Gate image attachments that pass the gate's MIME and emptiness filter.
+/// Exposed so callers (e.g. the bench audit) can report the exact images the
+/// gate would receive without duplicating the filter.
+pub fn gate_images<'a>(cfg: &DecisionConfig, images: &'a [ImageAttachment]) -> Vec<&'a ImageAttachment> {
     if !cfg.include_images {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for im in images {
+    images
+        .iter()
+        .filter(|im| {
         let mime = im.mime.trim().to_ascii_lowercase();
-        if !GATE_IMAGE_MIMES.contains(&mime.as_str()) || im.data_b64.trim().is_empty() {
-            continue;
-        }
-        out.push(json!({"type": "image", "data": im.data_url()}));
-    }
-    out
+            GATE_IMAGE_MIMES.contains(&mime.as_str()) && !im.data_b64.trim().is_empty()
+        })
+        .collect()
+}
+
+pub fn gate_media(cfg: &DecisionConfig, images: &[ImageAttachment]) -> Vec<Value> {
+    gate_images(cfg, images)
+        .into_iter()
+        .map(|im| json!({"type": "image", "data": im.data_url()}))
+        .collect()
 }
 
 /// Build the questions object dynamically from config.
@@ -444,6 +452,11 @@ pub struct GateReport {
     /// cache is invalidated then.
     pub connection_failed: bool,
     pub probe: ProbeStatus,
+    /// Raw gate request state, questions and response body for lossless audit
+    /// (None when the gate was skipped or no request was built).
+    pub raw_state: Option<String>,
+    pub raw_questions: Option<Value>,
+    pub raw_response: Option<Value>,
 }
 
 impl GateReport {
@@ -466,6 +479,9 @@ impl GateReport {
             timed_out,
             connection_failed,
             probe,
+            raw_state: None,
+            raw_questions: None,
+            raw_response: None,
         }
     }
 }
@@ -722,6 +738,12 @@ pub async fn run_gate(
         );
     }
     let req = build_request(cfg, esc, messages);
+    let raw_state = req
+        .payload
+        .get("state")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let raw_questions = req.payload.get("questions").cloned();
     let model = if probe.model.trim().is_empty() { cfg.model.trim().to_string() } else { probe.model.clone() };
     match client.ask(&req.payload).await {
         Err((msg, timed_out, connection_failed)) => {
@@ -738,6 +760,8 @@ pub async fn run_gate(
                 timed_out,
             );
             rep.images = req.images;
+            rep.raw_state = raw_state;
+            rep.raw_questions = raw_questions;
             rep
         }
         Ok(body) => {
@@ -753,6 +777,8 @@ pub async fn run_gate(
                     false,
                 );
                 rep.images = req.images;
+                rep.raw_state = raw_state;
+                rep.raw_questions = raw_questions;
                 return rep;
             }
             let result = decide(cfg, esc, &raw);
@@ -770,6 +796,9 @@ pub async fn run_gate(
                 timed_out: false,
                 connection_failed: false,
                 probe: probe.status,
+                raw_state,
+                raw_questions,
+                raw_response: Some(body),
             }
         }
     }
@@ -965,6 +994,9 @@ mod tests {
             timed_out: false,
             connection_failed: false,
             probe: ProbeStatus::Ready,
+            raw_state: None,
+            raw_questions: None,
+            raw_response: None,
         };
         assert_eq!(
             log_gate(&rep),

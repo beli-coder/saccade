@@ -42,6 +42,10 @@ pub struct UsageMetrics {
     pub decoding_duration: Option<f64>,
     pub prefill_speed_tps: Option<f64>,
     pub decoding_speed_tps: Option<f64>,
+    /// Backend-specific extras kept verbatim when the usage chunk carries them
+    /// (e.g. prefix-cache and speculative-decoding figures). Null when absent.
+    pub flm_prefix_cache: Option<Value>,
+    pub dflash: Option<Value>,
 }
 
 impl UsageMetrics {
@@ -54,6 +58,8 @@ impl UsageMetrics {
             && self.decoding_duration.is_none()
             && self.prefill_speed_tps.is_none()
             && self.decoding_speed_tps.is_none()
+            && self.flm_prefix_cache.is_none()
+            && self.dflash.is_none()
     }
 
     /// One-line debug/trace summary of the backend speed figures.
@@ -64,8 +70,16 @@ impl UsageMetrics {
         fn fnum(v: Option<f64>) -> String {
             v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "-".into())
         }
+        let extras = match (&self.flm_prefix_cache, &self.dflash) {
+            (None, None) => String::new(),
+            _ => format!(
+                " flm_prefix_cache={} dflash={}",
+                self.flm_prefix_cache.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                self.dflash.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            ),
+        };
         format!(
-            "decoding_speed_tps={} prefill_speed_tps={} prefill_duration_ttft={} decoding_duration={} cached_tokens={} active_kv_tokens={} prompt_tokens={} completion_tokens={}",
+            "decoding_speed_tps={} prefill_speed_tps={} prefill_duration_ttft={} decoding_duration={} cached_tokens={} active_kv_tokens={} prompt_tokens={} completion_tokens={}{extras}",
             fnum(self.decoding_speed_tps),
             fnum(self.prefill_speed_tps),
             fnum(self.prefill_duration_ttft),
@@ -76,6 +90,18 @@ impl UsageMetrics {
             num(self.completion_tokens),
         )
     }
+}
+
+/// Raw wire capture for one request (used by the headless bench audit).
+///
+/// `raw_sse` holds each SSE `data:` payload exactly as decoded (JSON text or
+/// `[DONE]`), in arrival order. `http_error_body` holds the untruncated body of
+/// a non-success HTTP response; callers must redact secrets before writing it.
+#[derive(Clone, Debug, Default)]
+pub struct WireCapture {
+    pub raw_sse: Vec<String>,
+    pub http_error_body: Option<String>,
+    pub http_status: Option<u16>,
 }
 
 /// Events emitted while one streaming request is in flight.
@@ -203,6 +229,12 @@ impl StreamState {
                 if let Some(v) = usage.get(key).and_then(|x| x.as_f64()) {
                     *slot = Some(v);
                 }
+            }
+            if let Some(v) = usage.get("flm_prefix_cache").filter(|v| !v.is_null()) {
+                self.usage.flm_prefix_cache = Some(v.clone());
+            }
+            if let Some(v) = usage.get("dflash").filter(|v| !v.is_null()) {
+                self.usage.dflash = Some(v.clone());
             }
         }
         let Some(choice) = v.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()) else {
@@ -472,6 +504,18 @@ impl Provider {
         body: Vec<u8>,
         sent: Arc<std::sync::OnceLock<std::time::Instant>>,
     ) -> Result<reqwest::Response, String> {
+        let mut capture = WireCapture::default();
+        self.post_chat_bytes_timed_capture(body, sent, &mut capture).await
+    }
+
+    /// Like [`Provider::post_chat_bytes_timed`], but also records the raw
+    /// untruncated error body / status on a non-success response into `capture`.
+    pub async fn post_chat_bytes_timed_capture(
+        &self,
+        body: Vec<u8>,
+        sent: Arc<std::sync::OnceLock<std::time::Instant>>,
+        capture: &mut WireCapture,
+    ) -> Result<reqwest::Response, String> {
         let url = self.chat_url.clone();
         let mut pending = Some(body);
         let stream = futures_util::stream::once(async move {
@@ -490,14 +534,30 @@ impl Provider {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            capture.http_status = Some(status.as_u16());
+            capture.http_error_body = Some(body.clone());
             return Err(http_error_message(status.as_u16(), &body));
         }
         Ok(resp)
     }
 
     /// Decode an in-flight streaming response into [`ProviderEvent`]s.
-    pub async fn consume_stream<F>(&self, resp: reqwest::Response, mut emit: F)
+    pub async fn consume_stream<F>(&self, resp: reqwest::Response, emit: F)
     where
+        F: FnMut(ProviderEvent) + Send,
+    {
+        let mut capture = WireCapture::default();
+        self.consume_stream_capture(resp, emit, &mut capture).await;
+    }
+
+    /// Same as [`Provider::consume_stream`], additionally recording every raw
+    /// SSE `data:` payload into `capture.raw_sse`.
+    pub async fn consume_stream_capture<F>(
+        &self,
+        resp: reqwest::Response,
+        mut emit: F,
+        capture: &mut WireCapture,
+    ) where
         F: FnMut(ProviderEvent) + Send,
     {
         let mut stream = resp.bytes_stream();
@@ -516,6 +576,7 @@ impl Provider {
                 }
             };
             for payload in decoder.feed(&bytes) {
+                capture.raw_sse.push(payload.clone());
                 for ev in state.feed_payload(&payload) {
                     emit(ev);
                 }
@@ -529,6 +590,7 @@ impl Provider {
         // not terminated by a blank line, then decide whether the end was clean.
         if !state.done && state.error.is_none() && state.finish_reason.is_none() && stream_error.is_none() {
             for payload in decoder.finish() {
+                capture.raw_sse.push(payload.clone());
                 for ev in state.feed_payload(&payload) {
                     emit(ev);
                 }

@@ -662,6 +662,9 @@ mod tests {
             timed_out: false,
             connection_failed: false,
             probe: ProbeStatus::Ready,
+            raw_state: None,
+            raw_questions: None,
+            raw_response: None,
         };
         let g = gate_from_report(&cfg, &esc, &report);
         assert_eq!(gate_summary(&g), "gate: esc 0.77 · full 0.80 · high · 61 ms");
