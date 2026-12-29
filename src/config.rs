@@ -179,7 +179,16 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 14;
+pub const CONFIG_VERSION: u32 = 15;
+
+/// Shipped `needs_escalation` question through config v14. Replaced by the
+/// v15 default only when unchanged.
+pub const LEGACY_NEEDS_ESCALATION_QUESTION: &str = "Does this request require deeper multi-step reasoning, STEM/math derivations, diagram reading, or complex debugging better suited to the escalation backend?";
+
+/// Shipped `tool_tier` criteria through config v14. Replaced by the v15
+/// defaults only when unchanged.
+pub const LEGACY_TOOL_TIER_BASIC: &str = "Quick arithmetic, symbolic math, web search, or webpage reading.";
+pub const LEGACY_TOOL_TIER_FULL: &str = "Local desktop actions, files/notes, screenshots, or specialized lookups.";
 
 /// The 9-name `forward_tools` default shipped through config v12. It omitted
 /// several real primary tools, so v13 clears it to "all non-routing tools".
@@ -388,6 +397,36 @@ impl Config {
             // model field is dropped and the offline policy resolves strictly
             // to the primary backend or an explicit error.
             self.version = 12;
+        }
+        if self.version < 15 {
+            // Version 14 -> 15: the 2026-12-28 gate sweep (368 runs) showed the
+            // old question text escalating routine physics/math and code
+            // explanations while missing live web research and code writing.
+            // The questions and the escalation threshold are retuned; only
+            // untouched shipped defaults are replaced, custom text survives.
+            if self.routing.decision.questions.needs_escalation.trim()
+                == LEGACY_NEEDS_ESCALATION_QUESTION
+            {
+                self.routing.decision.questions.needs_escalation =
+                    DecisionQuestionsConfig::default().needs_escalation;
+            }
+            let tier = &mut self.routing.decision.questions.tool_tier.criteria;
+            if tier.get("basic").map(|s| s.trim()) == Some(LEGACY_TOOL_TIER_BASIC) {
+                tier.insert(
+                    "basic".into(),
+                    ChoiceQuestionConfig::default().criteria["basic"].clone(),
+                );
+            }
+            if tier.get("full").map(|s| s.trim()) == Some(LEGACY_TOOL_TIER_FULL) {
+                tier.insert(
+                    "full".into(),
+                    ChoiceQuestionConfig::default().criteria["full"].clone(),
+                );
+            }
+            if (self.routing.decision.escalate_threshold - 0.40).abs() < 1e-6 {
+                self.routing.decision.escalate_threshold = 0.30;
+            }
+            self.version = 15;
         }
     }
 
@@ -978,9 +1017,9 @@ pub struct ChoiceQuestionConfig {
 impl Default for ChoiceQuestionConfig {
     fn default() -> Self {
         let mut criteria = BTreeMap::new();
-        criteria.insert("none".into(), "Casual chat, greetings, or direct answers needing no tools.".into());
-        criteria.insert("basic".into(), "Quick arithmetic, symbolic math, web search, or webpage reading.".into());
-        criteria.insert("full".into(), "Local desktop actions, files/notes, screenshots, or specialized lookups.".into());
+        criteria.insert("none".into(), "Casual chat, greetings, definitions, or direct answers that need no tools.".into());
+        criteria.insert("basic".into(), "Quick arithmetic or symbolic math only: calculator and sympy. No web, file or desktop tools.".into());
+        criteria.insert("full".into(), "Anything needing web search or webpage reading, research lookups (arXiv, PubMed, DOI, Wikipedia), files/notes, screenshots, or local desktop actions.".into());
         Self { instructions: "Starting tool tier needed if handled by the primary backend.".into(), criteria }
     }
 }
@@ -1020,7 +1059,7 @@ pub struct DecisionQuestionsConfig {
 impl Default for DecisionQuestionsConfig {
     fn default() -> Self {
         Self {
-            needs_escalation: "Does this request require deeper multi-step reasoning, STEM/math derivations, diagram reading, or complex debugging better suited to the escalation backend?".into(),
+            needs_escalation: "Escalate this request to the escalation backend? Answer true when it needs one of: live web research across several searches and sources with citations; writing or fixing non-trivial code (new functions, parsers, SQL, regex, concurrency); a multi-step chain of tool lookups; finding facts buried in a very long document; or a tricky problem where a wrong first answer is likely (impossible or trick setups, careful proofs). Answer false when a single tool call or routine textbook work answers it: quick arithmetic, unit conversions, basic statics/physics/engineering formulas, simple algebra, definitions, or short explanations of familiar concepts. Do not escalate just because the topic is STEM.".into(),
             tool_tier: ChoiceQuestionConfig::default(),
             initial_effort: EffortQuestionConfig::default(),
         }
@@ -1063,7 +1102,7 @@ impl Default for DecisionConfig {
             model: String::new(),
             api_key_env: None,
             timeout_ms: 1500,
-            escalate_threshold: 0.40,
+            escalate_threshold: 0.30,
             full_tools_promote_prob: 0.30,
             include_images: true,
             max_state_chars: 1600,
@@ -2052,6 +2091,33 @@ mod tests {
     }
 
     #[test]
+    fn v14_gate_defaults_migrate_to_the_retuned_v15_ones() {
+        let mut cfg = Config::default();
+        cfg.version = 14;
+        cfg.routing.decision.questions.needs_escalation = LEGACY_NEEDS_ESCALATION_QUESTION.into();
+        cfg.routing.decision.questions.tool_tier.criteria.insert("basic".into(), LEGACY_TOOL_TIER_BASIC.into());
+        cfg.routing.decision.questions.tool_tier.criteria.insert("full".into(), LEGACY_TOOL_TIER_FULL.into());
+        cfg.routing.decision.escalate_threshold = 0.40;
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.routing.decision.escalate_threshold, 0.30);
+        assert!(cfg.routing.decision.questions.needs_escalation.contains("live web research"));
+        assert!(cfg.routing.decision.questions.tool_tier.criteria["basic"].contains("symbolic math only"));
+        assert!(cfg.routing.decision.questions.tool_tier.criteria["full"].contains("research lookups"));
+        // Custom text and an explicit threshold survive untouched.
+        let mut custom = Config::default();
+        custom.version = 14;
+        custom.routing.decision.questions.needs_escalation = "Escalate?".into();
+        custom.routing.decision.questions.tool_tier.criteria.insert("basic".into(), "mine".into());
+        custom.routing.decision.escalate_threshold = 0.55;
+        custom.migrate();
+        assert_eq!(custom.version, CONFIG_VERSION);
+        assert_eq!(custom.routing.decision.questions.needs_escalation, "Escalate?");
+        assert_eq!(custom.routing.decision.questions.tool_tier.criteria["basic"], "mine");
+        assert_eq!(custom.routing.decision.escalate_threshold, 0.55);
+    }
+
+    #[test]
     fn defaults_describe_the_role_based_routing_pipeline() {
         let cfg = Config::default();
         let e = &cfg.backends.escalation;
@@ -2109,13 +2175,13 @@ mod tests {
         assert_eq!(d.endpoint, "/v1/systemone");
         assert_eq!(d.models_endpoint, "/v1/systemone/models");
         assert_eq!(d.timeout_ms, 1500);
-        assert_eq!(d.escalate_threshold, 0.40);
+        assert_eq!(d.escalate_threshold, 0.30);
         assert_eq!(d.full_tools_promote_prob, 0.30);
         assert!(d.include_images);
         assert_eq!(d.max_state_chars, 1600);
         assert_eq!(d.probe_interval_s, 30);
         assert!(!d.allow_auto_pick_model);
-        assert!(d.questions.needs_escalation.contains("escalation backend"));
+        assert!(d.questions.needs_escalation.contains("live web research"));
         assert!(d.questions.initial_effort.enabled);
         assert_eq!(d.questions.tool_tier.criteria.len(), 3);
         assert!(Config::default().validate().is_empty(), "{:?}", Config::default().validate());

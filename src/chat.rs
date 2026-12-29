@@ -675,8 +675,66 @@ pub fn trim_for_request(
     // cap each tool message at a few characters per remaining token.
     let cap_chars = (budget as usize).saturating_mul(3).clamp(600, 12_000);
     truncate_tool_outputs(&mut out, cap_chars);
+    truncate_oversized_turn(&mut out, budget, vision);
     let dropped = out.len() != before;
     (out, dropped)
+}
+
+/// Marker put in front of a current-turn message that had to be cut to fit the
+/// context window.
+pub const TRUNCATED_TURN_MARKER: &str =
+    "[Earlier part of this message was truncated to fit the context window.]\n\n";
+
+/// `trim_to_budget` never splits the current turn, so one huge pasted message
+/// can still exceed the window and make the backend reject the whole request
+/// with a context-length error. Keep the most recent text (the tail) and mark
+/// the cut. Returns true when anything was shortened.
+pub fn truncate_oversized_turn(messages: &mut [ChatMessage], budget: u32, vision: VisionModel) -> bool {
+    let mut changed = false;
+    for _ in 0..8 {
+        let total = estimate_messages_tokens(messages, vision);
+        if total <= budget {
+            break;
+        }
+        let Some((idx, est)) = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == Role::User && estimate_tokens_text(&m.content) > 32)
+            .map(|(i, m)| (i, estimate_tokens_text(&m.content)))
+            .max_by_key(|(_, e)| *e)
+        else {
+            break;
+        };
+        let over = total - budget;
+        let marker = estimate_tokens_text(TRUNCATED_TURN_MARKER);
+        let keep = est.saturating_sub(over.saturating_add(marker)).max(32);
+        if keep >= est {
+            break;
+        }
+        let tail = tail_for_tokens(&messages[idx].content, keep);
+        let mut new_content = String::with_capacity(TRUNCATED_TURN_MARKER.len() + tail.len());
+        new_content.push_str(TRUNCATED_TURN_MARKER);
+        new_content.push_str(tail);
+        messages[idx].content = new_content;
+        changed = true;
+    }
+    changed
+}
+
+/// Longest suffix of `text` whose token estimate fits `tokens`.
+fn tail_for_tokens(text: &str, tokens: u32) -> &str {
+    let limit = tokens as f32;
+    let mut used = 0f32;
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        let w = if c.is_ascii() { 0.25 } else { 1.0 };
+        if used + w > limit {
+            break;
+        }
+        used += w;
+        start = i;
+    }
+    &text[start..]
 }
 
 /// Drop trailing empty assistant placeholders (the streaming slot) so they are
@@ -1168,6 +1226,21 @@ mod tests {
         assert_eq!(out[0].role, Role::User);
         let api = messages_to_api("system prompt", &out);
         assert_eq!(api[0]["role"], "system");
+    }
+
+    #[test]
+    fn trim_for_request_truncates_one_oversized_user_message_to_the_tail() {
+        let huge = format!("{}TAIL-MARKER", "word ".repeat(20_000));
+        let msgs = vec![ChatMessage::user(huge)];
+        let (out, _) = trim_for_request(&msgs, 2048, 256, "sys", None, 0, VisionModel::Qwen35);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].content.starts_with(TRUNCATED_TURN_MARKER));
+        assert!(out[0].content.ends_with("TAIL-MARKER"));
+        assert!(estimate_messages_tokens(&out, VisionModel::Qwen35) <= 2048);
+        // A message that already fits is untouched.
+        let small = vec![ChatMessage::user("hello")];
+        let (out, _) = trim_for_request(&small, 2048, 256, "sys", None, 0, VisionModel::Qwen35);
+        assert_eq!(out[0].content, "hello");
     }
 
     #[test]

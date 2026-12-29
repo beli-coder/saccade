@@ -576,11 +576,66 @@ fn plaintext_args_allowed(spec: &Value, args: &serde_json::Map<String, Value>) -
 /// that tool (required keys present, no unknown keys). Normal prose that
 /// merely mentions a tool name never matches.
 pub fn recover_plaintext_tool_call(content: &str, tools: &[Value]) -> Option<ToolCall> {
-    let trimmed = content.trim();
+    let trimmed = strip_trailing_markers(content);
     if trimmed.is_empty() || trimmed.chars().count() > 4096 {
         return None;
     }
-    let body = unwrap_single_fence(trimmed).trim();
+    let body = strip_trailing_markers(unwrap_single_fence(trimmed));
+    if let Some(call) = parse_brace_call(body, tools) {
+        return Some(call);
+    }
+    if let Some(call) = parse_python_call(body, tools) {
+        return Some(call);
+    }
+    // A call the model wrapped in inline code after a short answer, e.g.
+    // "**123928** `calculator{expression: "147 * 839 + 291"}`". Only a call
+    // that ends the message qualifies; prose around it still never runs.
+    if let Some(inner) = trailing_inline_code_call(trimmed) {
+        if let Some(call) = parse_brace_call(inner, tools) {
+            return Some(call);
+        }
+        if let Some(call) = parse_python_call(inner, tools) {
+            return Some(call);
+        }
+    }
+    None
+}
+
+/// Strip trailing special turn markers a local chat template can emit after a
+/// plaintext call (`<tool_call|>`, `<|tool_call|>`, `<|/tool_call|>`,
+/// `<end_of_turn>`), plus surrounding whitespace.
+fn strip_trailing_markers(s: &str) -> &str {
+    let mut t = s.trim();
+    loop {
+        let mut cut = false;
+        for m in ["<tool_call|>", "<|tool_call|>", "<|/tool_call|>", "</tool_call>", "<end_of_turn>"] {
+            if let Some(rest) = t.strip_suffix(m) {
+                t = rest.trim_end();
+                cut = true;
+            }
+        }
+        if !cut {
+            break;
+        }
+    }
+    t
+}
+
+/// The single backtick-quoted span that ends the message, if any.
+fn trailing_inline_code_call(content: &str) -> Option<&str> {
+    let t = content.trim_end();
+    let without = t.strip_suffix('`')?;
+    let start = without.rfind('`')?;
+    let inner = without[start + 1..].trim();
+    if inner.is_empty() || inner.contains('`') {
+        return None;
+    }
+    Some(inner)
+}
+
+/// `name{...}` plaintext call over the whole body.
+fn parse_brace_call(body: &str, tools: &[Value]) -> Option<ToolCall> {
+    let body = body.trim();
     let name_end = body
         .char_indices()
         .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
@@ -643,6 +698,66 @@ pub fn recover_plaintext_tool_call(content: &str, tools: &[Value]) -> Option<Too
         s.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) == Some(name)
     })?;
     let args = parse_plaintext_args(inner)?;
+    if !plaintext_args_allowed(spec, &args) {
+        return None;
+    }
+    Some(ToolCall {
+        id: format!("call_{}", crate::chat::new_id()),
+        kind: "function".into(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: Value::Object(args).to_string(),
+        },
+    })
+}
+
+/// Python-style plaintext call over the whole body: `name(key=value, ...)` or
+/// `name({...})`. Only a whole-message call qualifies.
+fn parse_python_call(body: &str, tools: &[Value]) -> Option<ToolCall> {
+    let body = body.trim();
+    let open = body.find('(')?;
+    if !body.ends_with(')') {
+        return None;
+    }
+    let name = body[..open].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let spec = tools.iter().find(|s| {
+        s.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) == Some(name)
+    })?;
+    let inner = body[open + 1..body.len() - 1].trim();
+    let args = if inner.is_empty() {
+        serde_json::Map::new()
+    } else if inner.starts_with('{') {
+        match serde_json::from_str::<Value>(inner) {
+            Ok(Value::Object(m)) => m,
+            _ => return None,
+        }
+    } else {
+        let mut map = serde_json::Map::new();
+        for item in split_top_level(inner, ',')? {
+            let item = item.trim();
+            if item.is_empty() {
+                return None;
+            }
+            let parts = split_top_level(item, '=')?;
+            if parts.len() != 2 {
+                return None;
+            }
+            let key = parts[0].trim();
+            if key.is_empty()
+                || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                return None;
+            }
+            let value = parse_loose_value(parts[1].trim())?;
+            if map.insert(key.to_string(), value).is_some() {
+                return None;
+            }
+        }
+        map
+    };
     if !plaintext_args_allowed(spec, &args) {
         return None;
     }
@@ -805,6 +920,23 @@ mod tests {
         let c = recover_plaintext_tool_call("```\ncapture_screen{}\n```", &tools).unwrap();
         assert_eq!(c.function.name, "capture_screen");
 
+        // Backtick-wrapped call after a short answer (still ends the message).
+        let c = recover_plaintext_tool_call("**123928** `calculator{expression: \"147 * 839 + 291\"}`", &tools).unwrap();
+        assert_eq!(c.function.name, "calculator");
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap();
+        assert_eq!(args["expression"], "147 * 839 + 291");
+        // Python-style whole-message call.
+        let c = recover_plaintext_tool_call("search_files(query=\"*.rs\", max_results=10)", &tools).unwrap();
+        assert_eq!(c.function.name, "search_files");
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap();
+        assert_eq!(args["query"], "*.rs");
+        // Python-style with a JSON object argument.
+        let c = recover_plaintext_tool_call("calculator({\"expression\":\"39312 / 3\"})", &tools).unwrap();
+        assert_eq!(c.function.name, "calculator");
+        // Trailing special turn marker after the call.
+        let c = recover_plaintext_tool_call("search_files{query:<|\"|>config.toml<|\"|>}<tool_call|>", &tools).unwrap();
+        assert_eq!(c.function.name, "search_files");
+
         // Normal prose mentioning a tool name is never executed.
         for prose in [
             "I will use capture_screen to look at your screen.",
@@ -814,6 +946,8 @@ mod tests {
             "```\ncapture_screen{}\n```\nthanks",
             "First I thought about open_app{name:<|\"|>x<|\"|>} but changed my mind.",
             "capture_screen{} is the right tool.",
+            "Use `capture_screen{}` to look at it.",
+            "I ran calculator{expression: \"1+1\"} earlier.",
         ] {
             assert!(
                 recover_plaintext_tool_call(prose, &tools).is_none(),
