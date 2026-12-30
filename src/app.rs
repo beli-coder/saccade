@@ -2215,6 +2215,40 @@ impl SaccadeApp {
         }
     }
 
+    /// Header action cluster: New, backend restart, history, settings, hide.
+    /// Laid out from the right edge so it can sit beside either a full header
+    /// row or the compact single-row header.
+    fn header_actions(&mut self, ui: &mut egui::Ui, flm_clicked: &mut bool) {
+        let ctx = ui.ctx().clone();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if header_button(ui, HeaderIcon::Close, None, "Hide (Esc)") {
+                self.dismiss(&ctx);
+            }
+            if header_button(ui, HeaderIcon::Settings, None, "Settings") {
+                self.open_settings();
+            }
+            if header_button(ui, HeaderIcon::History, None, "History") {
+                self.show_history = !self.show_history;
+            }
+            if header_button(
+                ui,
+                HeaderIcon::Restart,
+                None,
+                if self.backend_busy {
+                    "FastFlowLM: working…"
+                } else {
+                    "Start / restart the FastFlowLM backend"
+                },
+            ) && !self.backend_busy
+            {
+                *flm_clicked = true;
+            }
+            if header_button(ui, HeaderIcon::Plus, Some("New"), "New conversation") {
+                self.new_conversation(&ctx);
+            }
+        });
+    }
+
     /// Window the user was actually looking at for a hotkey capture. When
     /// Saccade's own window held the foreground (it was left open), fall back
     /// to the last foreign window recorded when Saccade was shown.
@@ -5071,7 +5105,13 @@ impl eframe::App for SaccadeApp {
         let mut prompt_screenshot = false;
         let mut header_selection = HeaderSelection::default();
         let header_p = Palette::of(ctx);
-        let narrow_header = ctx.content_rect().width() < 420.0;
+        // Vertical chrome budget: a phone-shaped window must keep most of its
+        // height for the conversation, so the header and composer compact when
+        // the window is short (see `layout::chrome_plan`).
+        let content_size = ctx.content_rect().size();
+        let plan = crate::layout::chrome_plan(content_size.x, content_size.y);
+        let narrow_header = plan.narrow;
+        let tight_window = plan.tight;
         let header_pad = if narrow_header { 8 } else { 12 };
         egui::Panel::top("header")
             .frame(
@@ -5081,72 +5121,62 @@ impl eframe::App for SaccadeApp {
             )
             .show(root_ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                // One quiet bar: brand mark, title (when there is room) and
-                // the window/session actions. No chips or separate tiles.
-                ui.horizontal(|ui| {
-                    let mark = if narrow_header { 24.0 } else { 28.0 };
-                    let (mark_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(mark, mark), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        mark_rect,
-                        egui::CornerRadius::same(design::RADIUS_MD),
-                        header_p.primary,
-                    );
-                    ui.painter().text(
-                        mark_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "S",
-                        design::semibold(if narrow_header { 12.5 } else { 14.5 }),
-                        header_p.primary_foreground,
-                    );
-                    if !narrow_header {
-                        ui.label(
-                            RichText::new("Saccade")
-                                .font(design::semibold(15.0))
-                                .color(header_p.foreground),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if header_button(ui, HeaderIcon::Close, None, "Hide (Esc)") {
-                            self.dismiss(ctx);
-                        }
-                        if header_button(ui, HeaderIcon::Settings, None, "Settings") {
-                            self.open_settings();
-                        }
-                        if header_button(ui, HeaderIcon::History, None, "History") {
-                            self.show_history = !self.show_history;
-                        }
-                        if header_button(
-                            ui,
-                            HeaderIcon::Restart,
-                            None,
-                            if self.backend_busy {
-                                "FastFlowLM: working…"
-                            } else {
-                                "Start / restart the FastFlowLM backend"
+                if plan.compact_header {
+                    // Short window: one header row instead of two, so the
+                    // conversation is not starved of height.
+                    ui.horizontal(|ui| {
+                        header_mark(ui, 24.0);
+                        let icons_w = 70.0 + 4.0 * 30.0 + 5.0 * 6.0;
+                        let sel_w = (ui.available_width() - icons_w).max(160.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(sel_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(sel_w);
+                                let (selection, _) = header_selector_row(
+                                    ui,
+                                    self.config.research.mode,
+                                    &self.config.backends.primary.model,
+                                    &self.models,
+                                    self.models_loading,
+                                    self.models_error.as_deref(),
+                                    self.tps_marker_text().as_deref(),
+                                    self.busy,
+                                );
+                                header_selection = selection;
                             },
-                        ) && !self.backend_busy
-                        {
-                            flm_clicked = true;
-                        }
-                        if header_button(ui, HeaderIcon::Plus, Some("New"), "New conversation") {
-                            self.new_conversation(ctx);
-                        }
+                        );
+                        self.header_actions(ui, &mut flm_clicked);
                     });
-                });
+                } else {
+                    // One quiet bar: brand mark, title (when there is room) and
+                    // the window/session actions. No chips or separate tiles.
+                    ui.horizontal(|ui| {
+                        let mark = if narrow_header { 24.0 } else { 28.0 };
+                        header_mark(ui, mark);
+                        if !narrow_header {
+                            ui.label(
+                                RichText::new("Saccade")
+                                    .font(design::semibold(15.0))
+                                    .color(header_p.foreground),
+                            );
+                        }
+                        self.header_actions(ui, &mut flm_clicked);
+                    });
 
-                // Search mode, model selector and live decode speed.
-                let (selection, _row_layout) = header_selector_row(
-                    ui,
-                    self.config.research.mode,
-                    &self.config.backends.primary.model,
-                    &self.models,
-                    self.models_loading,
-                    self.models_error.as_deref(),
-                    self.tps_marker_text().as_deref(),
-                    self.busy,
-                );
-                header_selection = selection;
+                    // Search mode, model selector and live decode speed.
+                    let (selection, _row_layout) = header_selector_row(
+                        ui,
+                        self.config.research.mode,
+                        &self.config.backends.primary.model,
+                        &self.models,
+                        self.models_loading,
+                        self.models_error.as_deref(),
+                        self.tps_marker_text().as_deref(),
+                        self.busy,
+                    );
+                    header_selection = selection;
+                }
 
                 // A single plain-language route line replaces the old stack of
                 // status tiles. It only appears when something needs saying.
@@ -5231,20 +5261,24 @@ impl eframe::App for SaccadeApp {
                         }
                     }
                 }
-                if let Some(st) = self.status.clone() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(st)
-                                .font(design::regular(11.5))
-                                .color(header_p.muted_foreground),
-                        )
-                        .wrap(),
-                    );
+                if plan.show_status {
+                    if let Some(st) = self.status.clone() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(st)
+                                    .font(design::regular(11.5))
+                                    .color(header_p.muted_foreground),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
                 if let Some(err) = self.error.clone() {
                     design::alert(ui, AlertTone::Destructive, "Backend error", Some(&err));
                 }
-                design::separator(ui);
+                if !tight_window {
+                    design::separator(ui);
+                }
             });
         if let Some(mode) = header_selection.mode {
             self.config.research.mode = mode;
@@ -5272,14 +5306,14 @@ impl eframe::App for SaccadeApp {
             self.manual_flm_action(backend, true, ctx);
         }
         let chrome_p = Palette::of(ctx);
-        let narrow_composer = ctx.content_rect().width() < 420.0;
+        let narrow_composer = plan.narrow;
         egui::Panel::bottom("composer")
             .frame(
                 egui::Frame::NONE
                     .fill(chrome_p.background)
                     .inner_margin(egui::Margin::symmetric(
                         if narrow_composer { 8 } else { 12 },
-                        if narrow_composer { 6 } else { 10 },
+                        if tight_window || narrow_composer { 6 } else { 10 },
                     )),
             )
             .show(root_ui, |ui| {
@@ -5290,7 +5324,7 @@ impl eframe::App for SaccadeApp {
                     .corner_radius(egui::CornerRadius::same(if narrow_composer { 10 } else { 12 }))
                     .inner_margin(egui::Margin::symmetric(
                         if narrow_composer { 8 } else { 12 },
-                        if narrow_composer { 8 } else { 10 },
+                        if tight_window || narrow_composer { 8 } else { 10 },
                     ))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -5393,7 +5427,7 @@ impl eframe::App for SaccadeApp {
                             egui::TextEdit::multiline(&mut self.input)
                                 .id(egui::Id::new(INPUT_ID))
                                 .hint_text("Ask about anything on screen…")
-                                .desired_rows(2)
+                                .desired_rows(plan.composer_rows)
                                 .desired_width(f32::INFINITY)
                                 .frame(egui::Frame::NONE),
                         );
@@ -5454,7 +5488,7 @@ impl eframe::App for SaccadeApp {
                             }
                         });
                     });
-                if !narrow_composer {
+                if plan.show_hints {
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         design::kbd(ui, "Enter");
@@ -5695,6 +5729,21 @@ fn paint_icon(
             }
         }
     }
+}
+
+/// The brand tile ("S") painted as a filled rounded square.
+fn header_mark(ui: &mut egui::Ui, size: f32) {
+    let p = Palette::of(ui.ctx());
+    let (mark_rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(mark_rect, egui::CornerRadius::same(design::RADIUS_MD), p.primary);
+    ui.painter().text(
+        mark_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "S",
+        design::semibold(if size < 28.0 { 12.5 } else { 14.5 }),
+        p.primary_foreground,
+    );
 }
 
 fn header_button(

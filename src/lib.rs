@@ -27,6 +27,7 @@ pub mod math;
 pub mod perf;
 pub mod plot_spec;
 pub mod provider;
+pub mod layout;
 pub mod remote_health;
 pub mod research;
 pub mod shortcuts;
