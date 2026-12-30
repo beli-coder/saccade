@@ -14,6 +14,7 @@ pub mod chat;
 pub mod citations;
 pub mod config;
 pub mod decision;
+pub mod design;
 pub mod endpoint_test;
 pub mod tool_tiers;
 pub mod escalation;

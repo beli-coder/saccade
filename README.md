@@ -164,6 +164,7 @@ Launch normalization (pre-alpha.9): the executable field may be a bare program, 
 - **Instant invocation.** Warm hotkey-to-visible target: 30 ms.
 - **Near-zero idle cost.** Event-driven, sleeps when hidden, no polling, no timers.
 - **Native.** Rust and Win32; no Electron, no WebView, no embedded browser.
+- **Coherent native visual system.** A pure-egui design-token layer (`src/design.rs`) applies a shadcn/ui-inspired neutral zinc palette, light/dark tokens, typography, radii and reusable primitives (cards, buttons, badges, tabs, switches, alerts, dialogs) without HTML, CSS or JavaScript.
 - **Local by default and only.** The initial release targets one backend: FastFlowLM on the AMD XDNA2 NPU, via an OpenAI-compatible API on `127.0.0.1`. No accounts, subscriptions, telemetry, analytics, ads, or cloud dependencies.
 - **Screen awareness on request only.** Capture happens only after an explicit user action. No continuous recording, no background screen analysis.
 - **Small surface.** No app launcher, no marketplace, no dashboards, no multi-agent orchestration.
