@@ -47,6 +47,80 @@ fn fmt_prob(p: Option<f32>) -> Option<String> {
     p.map(|v| format!("{v:.2}"))
 }
 
+/// Turn a stored code token (for example `connect_refused`) into wording a
+/// person can read without knowing the log format.
+pub fn human_phrase(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "-".to_string();
+    }
+    let parts: Vec<String> = trimmed
+        .split(':')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "connect_refused" => "connection refused".to_string(),
+            "connect_timeout" => "connection timed out".to_string(),
+            "first_token_timeout" => "no first token in time".to_string(),
+            "request_timeout" | "stream_idle_timeout" => "timed out".to_string(),
+            "stream_error" => "stream error".to_string(),
+            "http_5xx" => "server error".to_string(),
+            "http_4xx" => "request rejected".to_string(),
+            "sticky_escalation" => "chat pinned to escalation".to_string(),
+            "breaker_open" => "escalation backend unavailable".to_string(),
+            "manual_retry" => "manual retry".to_string(),
+            "disabled" => "off".to_string(),
+            "primary" => "local".to_string(),
+            "escalation" => "escalated".to_string(),
+            "request_more_tools" => "more tools requested".to_string(),
+            "return_to_primary" => "returned to local".to_string(),
+            other => {
+                let spaced = other.replace('_', " ");
+                spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(" — ")
+    }
+}
+
+fn fmt_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    }
+}
+
+fn humanize_hop(hop: &str) -> String {
+    let cleaned = hop.trim();
+    let (path, reason) = if let Some(i) = cleaned.find("(reason=") {
+        let close = cleaned[i..].find(')').map(|e| i + e).unwrap_or(cleaned.len());
+        (&cleaned[..i], Some(&cleaned[i + 8..close]))
+    } else if let Some(i) = cleaned.find("(fallback reason=") {
+        let close = cleaned[i..].find(')').map(|e| i + e).unwrap_or(cleaned.len());
+        (&cleaned[..i], Some(&cleaned[i + 17..close]))
+    } else {
+        (cleaned, None)
+    };
+    let path = path
+        .replace("request_more_tools", "more tools requested")
+        .replace("primary", "local")
+        .replace("escalation", "escalated")
+        .replace(" -> ", " → ")
+        .replace("->", "→")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match reason {
+        Some(r) if !r.trim().is_empty() => format!("{path} — {}", human_phrase(r)),
+        _ => path,
+    }
+}
+
 /// Compact one-line gate chip, e.g.
 /// `gate: esc 0.77 · full 0.80 · high · 61 ms` or
 /// `gate: skipped (sticky_escalation)`.
@@ -126,6 +200,71 @@ impl GateTrace {
         }
         if let Some(err) = self.error.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push(format!("error: {err}"));
+        }
+        out
+    }
+
+    fn human_action(&self) -> String {
+        match self.action.trim() {
+            "primary" => "stayed local".to_string(),
+            "escalate" => "routed to escalation".to_string(),
+            "promote_full" => "switched to full tools".to_string(),
+            "degrade_full" => "kept basic tools".to_string(),
+            "breaker_skip" | "breaker_open" => "stayed local (escalation unavailable)".to_string(),
+            "" => "no decision".to_string(),
+            other if other.starts_with("err=") => "error".to_string(),
+            other => human_phrase(other),
+        }
+    }
+
+    /// Short, plain-language summary shown on an answer and in the live row.
+    pub fn human_summary(&self) -> String {
+        if let Some(reason) = self.skipped.as_deref().filter(|s| !s.trim().is_empty()) {
+            return format!("Gate skipped — {}", human_phrase(reason));
+        }
+        if let Some(err) = self.error.as_deref().filter(|s| !s.trim().is_empty()) {
+            return format!("Gate error: {err}");
+        }
+        format!("Gate: {}", self.human_action())
+    }
+
+    /// Expanded explanation for the "How this was answered" section. Scores
+    /// are percentages with their configured thresholds, not wire fields.
+    pub fn human_detail_lines(&self) -> Vec<String> {
+        if let Some(reason) = self.skipped.as_deref().filter(|s| !s.trim().is_empty()) {
+            return vec![format!("Gate skipped — {}", human_phrase(reason))];
+        }
+        let mut out = Vec::new();
+        out.push(format!("Gate: {}", self.human_action()));
+        if let Some(ms) = self.latency_ms {
+            out.push(format!("Gate took {}", fmt_duration(ms)));
+        }
+        match (self.needs_escalation, self.escalate_threshold) {
+            (Some(v), Some(t)) => out.push(format!(
+                "Escalation chance: {:.0}% (threshold {:.0}%)",
+                v * 100.0,
+                t * 100.0
+            )),
+            (Some(v), None) => out.push(format!("Escalation chance: {:.0}%", v * 100.0)),
+            _ => {}
+        }
+        match (self.full_prob, self.full_tools_promote_prob) {
+            (Some(p), Some(t)) => out.push(format!(
+                "Full-tools chance: {:.0}% (switches at {:.0}%)",
+                p * 100.0,
+                t * 100.0
+            )),
+            (Some(p), None) => out.push(format!("Full-tools chance: {:.0}%", p * 100.0)),
+            _ => {}
+        }
+        if let Some(tier) = self.tool_tier.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Tool level: {}", human_phrase(tier)));
+        }
+        if let Some(e) = self.initial_effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Starting effort: {e}"));
+        }
+        if let Some(err) = self.error.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Gate error: {err}"));
         }
         out
     }
@@ -360,6 +499,153 @@ impl RoutingTrace {
         }
         if !self.tool_names.is_empty() {
             out.push(format!("tools sent ({}): {}", self.tool_names.len(), self.tool_names.join(", ")));
+        }
+        out
+    }
+
+    /// Short, plain-language line shown on each assistant answer.
+    pub fn human_summary(&self) -> String {
+        let role = self.role.trim();
+        let label = self.label.trim();
+        let fallback = self.fallback_reason.as_deref().filter(|s| !s.trim().is_empty());
+        let who = match role {
+            "escalation" => {
+                let base = if label.is_empty() || label.eq_ignore_ascii_case("escalation") {
+                    "Escalated".to_string()
+                } else {
+                    format!("Escalated to {label}")
+                };
+                match fallback {
+                    Some(r) => format!("{base} (fallback: {})", human_phrase(r)),
+                    None => base,
+                }
+            }
+            "primary" => {
+                let base = if label.is_empty() || label.eq_ignore_ascii_case("primary") {
+                    "Local".to_string()
+                } else {
+                    format!("Local · {label}")
+                };
+                match fallback {
+                    Some(r) if label.is_empty() || label.eq_ignore_ascii_case("primary") => {
+                        format!("Local fallback ({})", human_phrase(r))
+                    }
+                    Some(r) => format!("Local fallback · {label} ({})", human_phrase(r)),
+                    None => base,
+                }
+            }
+            _ if !label.is_empty() => label.to_string(),
+            _ if !role.is_empty() => human_phrase(role),
+            _ => "Answered".to_string(),
+        };
+        let mut parts = vec![who];
+        if let Some((configured, served)) = self.model_mismatch() {
+            parts.push(format!("served {served} (configured {configured})"));
+        }
+        if let Some(e) = self.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("{} effort", e.trim()));
+        }
+        if let Some(t) = self.think.as_deref().filter(|s| !s.trim().is_empty()) {
+            let t = t.trim();
+            if let Some(v) = t.strip_prefix("think=") {
+                parts.push(match v {
+                    "false" => "thinking off".to_string(),
+                    "true" => "thinking on".to_string(),
+                    other => format!("thinking {other}"),
+                });
+            } else if !t.starts_with("effort=") {
+                parts.push(format!("thinking {t}"));
+            }
+        }
+        if self.tools_count > 0 {
+            parts.push(format!("{} tools", self.tools_count));
+        }
+        if let Some(ms) = self.total_ms.or(self.ttft_ms) {
+            parts.push(fmt_duration(ms));
+        }
+        parts.join(" · ")
+    }
+
+    /// Expanded explanation for the "How this was answered" section. This is
+    /// deliberately friendlier than `timeline_lines()` and `detail_lines()`,
+    /// which remain raw diagnostics for logs and tooling.
+    pub fn human_detail_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let role = self.role.trim();
+        let label = self.label.trim();
+        let source = match role {
+            "escalation" => {
+                if label.is_empty() || label.eq_ignore_ascii_case("escalation") {
+                    "Escalation backend".to_string()
+                } else {
+                    format!("Escalated to {label}")
+                }
+            }
+            "primary" => {
+                if label.is_empty() || label.eq_ignore_ascii_case("primary") {
+                    "Local backend".to_string()
+                } else {
+                    format!("Local backend: {label}")
+                }
+            }
+            _ if !label.is_empty() => label.to_string(),
+            _ => "Backend".to_string(),
+        };
+        out.push(format!("Answered by: {source}"));
+        if let Some((configured, served)) = self.model_mismatch() {
+            out.push(format!("Model mismatch: backend served {served}, configured {configured}"));
+        } else if let Some(m) = self.response_model.as_deref().filter(|s| !s.trim().is_empty()).or(Some(self.model.as_str())).filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Model: {}", m.trim()));
+        }
+        if let Some(e) = self.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Reasoning effort: {}", e.trim()));
+        }
+        if let Some(t) = self.think.as_deref().filter(|s| !s.trim().is_empty()) {
+            let t = t.trim();
+            let explained = if let Some(v) = t.strip_prefix("think=") {
+                match v {
+                    "false" => "off".to_string(),
+                    "true" => "on".to_string(),
+                    other => other.to_string(),
+                }
+            } else if t.starts_with("effort=") {
+                format!("effort {}", t.trim_start_matches("effort="))
+            } else {
+                t.to_string()
+            };
+            out.push(format!("Thinking: {explained}"));
+        }
+        if let Some(r) = self.fallback_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Fallback reason: {}", human_phrase(r)));
+        }
+        if !self.tool_names.is_empty() {
+            out.push(format!(
+                "Tools offered ({}): {}",
+                self.tool_names.len(),
+                self.tool_names.join(", ")
+            ));
+        } else if self.tools_count > 0 {
+            out.push(format!("Tools offered: {}", self.tools_count));
+        } else if let Some(tier) = self.tools_tier.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(format!("Tool level: {}", human_phrase(tier)));
+        }
+        if !self.hops.is_empty() {
+            out.push("Route changes:".to_string());
+            for hop in &self.hops {
+                out.push(format!("  {}", humanize_hop(hop)));
+            }
+        }
+        if let Some(g) = &self.gate {
+            out.extend(g.human_detail_lines());
+        }
+        if let Some(ms) = self.ttft_ms {
+            out.push(format!("First token: {}", fmt_duration(ms)));
+        }
+        if let Some(ms) = self.total_ms {
+            out.push(format!("Total time: {}", fmt_duration(ms)));
+        }
+        if !self.tool_calls.is_empty() {
+            out.push(format!("Tools used: {}", self.tool_calls.join(", ")));
         }
         out
     }
@@ -613,6 +899,59 @@ mod tests {
         assert!(log.contains("primary(basic)_->_escalate_reasoning_->_escalation"), "{log}");
     }
 
+    #[test]
+    fn human_ui_text_is_plain_language_and_hides_wire_fields() {
+        let mut t = RoutingTrace::new("escalation", "Glimmer 1.5", "glimmer-model");
+        t.response_model = Some("glimmer-model".into());
+        t.effort = Some("high".into());
+        t.record_tools(Some("full"), &["screenshot".into(), "web_search".into()]);
+        t.record_gate(GateTrace {
+            model: "gate-m".into(),
+            latency_ms: Some(61),
+            needs_escalation: Some(0.77),
+            escalate_threshold: Some(0.4),
+            tool_tier: Some("full".into()),
+            full_prob: Some(0.8),
+            full_tools_promote_prob: Some(0.3),
+            initial_effort: Some("high".into()),
+            action: "escalate".into(),
+            ..Default::default()
+        });
+        t.push_hop("escalation -> primary (fallback reason=connect_refused)");
+        t.push_hop("primary(basic) -> primary(full) (reason=request_more_tools:need more tools)");
+        t.ttft_ms = Some(250);
+        t.total_ms = Some(1400);
+        t.record_tool_call("web_search");
+
+        let line = t.human_summary();
+        assert!(line.starts_with("Escalated to Glimmer 1.5"), "{line}");
+        assert!(line.contains("high effort"), "{line}");
+        assert!(line.contains("2 tools"), "{line}");
+        assert!(line.contains("1.4 s"), "{line}");
+        assert!(!line.contains("role="), "{line}");
+        assert!(!line.starts_with("gate:"), "{line}");
+
+        let details = t.human_detail_lines().join("\n");
+        assert!(details.contains("Answered by: Escalated to Glimmer 1.5"), "{details}");
+        assert!(details.contains("Gate: routed to escalation"), "{details}");
+        assert!(details.contains("Escalation chance: 77% (threshold 40%)"), "{details}");
+        assert!(details.contains("Full-tools chance: 80% (switches at 30%)"), "{details}");
+        assert!(details.contains("Tools offered (2): screenshot, web_search"), "{details}");
+        assert!(details.contains("escalated → local"), "{details}");
+        assert!(details.contains("local(basic) → local(full)"), "{details}");
+        assert!(details.contains("more tools requested"), "{details}");
+        assert!(details.contains("connection refused"), "{details}");
+        assert!(details.contains("First token: 250 ms"), "{details}");
+        assert!(details.contains("Total time: 1.4 s"), "{details}");
+        assert!(!details.contains("needs_escalation ="), "{details}");
+        assert!(!details.contains("outbound:"), "{details}");
+
+        let g = GateTrace { skipped: Some("sticky_escalation".into()), ..Default::default() };
+        assert_eq!(g.human_summary(), "Gate skipped — chat pinned to escalation");
+        assert_eq!(g.human_detail_lines(), vec!["Gate skipped — chat pinned to escalation".to_string()]);
+    }
+
+    #[test]
     #[test]
     fn outbound_summaries_count_roles_and_chars() {
         let msgs = vec![

@@ -19,7 +19,7 @@ use crate::chat::{ChatMessage, Conversation, ImageAttachment, Role, ToolCall, Vi
 use crate::config::{self, Config, ScreenshotFormat, ThemeMode};
 use crate::escalation::{self, EscErrorKind, EscEvent, EscalationClient, EscalationIntercept, FallbackChoice};
 use crate::decision::{self, GateAction, GateReport, ProbeCache, ToolTier};
-use crate::design::{self, AlertTone, BadgeTone, ButtonVariant, Palette};
+use crate::design::{self, AlertTone, ButtonVariant, Palette};
 use crate::endpoint_test::{self, EndpointRole, EndpointTestReport};
 use crate::remote_health::{self, BreakerUiState, DispatchPermit, EscalationBreaker, ProbeStop};
 use crate::perf::{TurnClock, TurnPath, TurnTiming};
@@ -2321,6 +2321,30 @@ impl SaccadeApp {
         }
     }
 
+    /// Capture button in the prompt window: hide Saccade while grabbing the
+    /// remembered window behind it, then show and attach the result.
+    fn prompt_screenshot(&mut self, ctx: &egui::Context) {
+        self.note_activity();
+        let target = self.capture_target(0, None);
+        if let Some((hwnd, _)) = &target {
+            self.prev_window = Some(*hwnd);
+            self.capture_hint = Some(*hwnd);
+        }
+        let cap = match target {
+            Some((hwnd, _)) => self.grab_window(hwnd),
+            None => {
+                // No remembered window: fall back to the monitor under the cursor.
+                if self.visible {
+                    self.visible = false;
+                    win::hide_own_window_now();
+                }
+                win::capture_monitor_at_cursor()
+            }
+        };
+        self.show_window(ctx);
+        self.attach_window_capture(cap, None);
+    }
+
     fn attach_file_path(&mut self, path: &std::path::Path) {
         if self.attachments.len() >= MAX_ATTACHMENTS {
             self.status = Some(format!("At most {MAX_ATTACHMENTS} images can be attached."));
@@ -3648,6 +3672,11 @@ impl SaccadeApp {
         let backend_busy = self.backend_busy;
         let mut settings_tab = self.settings_tab;
         let mut close_settings = false;
+        let viewport = ctx.content_rect().size();
+        let dialog = design::dialog_size(ctx, [680.0, 640.0]);
+        // Tabs wrap to a second row in a phone-width window, so leave room for it.
+        let settings_scroll_h = (dialog[1] - if viewport.x < 420.0 { 210.0 } else { 170.0 })
+            .clamp(140.0, 500.0);
         let draft = self.settings_draft.as_mut();
         egui::Window::new("Settings")
             .open(&mut open)
@@ -3656,11 +3685,13 @@ impl SaccadeApp {
             .title_bar(false)
             .movable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_size([680.0, 640.0])
+            .default_size(dialog)
+            .max_width((viewport.x - 12.0).max(280.0))
+            .max_height((viewport.y - 12.0).max(240.0))
             .show(ctx, |ui| {
                 let Some(d) = draft else { return };
                 let p = Palette::of(ctx);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Settings")
@@ -3685,7 +3716,7 @@ impl SaccadeApp {
                     &["Backends", "Routing", "Interface", "Shortcuts"],
                 );
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(settings_scroll_h).show(ui, |ui| {
                     match settings_tab {
                         0 => {
                             design::muted(
@@ -3696,7 +3727,7 @@ impl SaccadeApp {
                     egui::CollapsingHeader::new("Primary backend (default chat)")
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Display label");
                                 opt_text(ui, &mut d.backends.primary.display_name, "optional; falls back to model id");
                                 ui.label("Model");
@@ -3705,13 +3736,13 @@ impl SaccadeApp {
                             });
                             ui.label("Base URL (any OpenAI-compatible endpoint)");
                             ui.text_edit_singleline(&mut d.backends.primary.base_url);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Chat path");
                                 ui.text_edit_singleline(&mut d.backends.primary.chat_path);
                                 ui.label("Models path");
                                 ui.text_edit_singleline(&mut d.backends.primary.models_path);
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Test endpoint").clicked() {
                                     test_click = Some(EndpointRole::Primary);
                                 }
@@ -3727,7 +3758,7 @@ impl SaccadeApp {
                             }
                             ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml; the environment variable name above wins if both are set)");
                             ui.add(egui::TextEdit::singleline(&mut self.api_key_draft).password(true));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Thinking parameter (empty = send none)");
                                 opt_text(ui, &mut d.backends.primary.thinking_param, "field name");
                                 let mut mode = match d.backends.primary.thinking_override {
@@ -3754,19 +3785,19 @@ impl SaccadeApp {
                             });
                             ui.checkbox(&mut d.backends.primary.supports_images, "Primary model accepts images");
                             ui.checkbox(&mut d.backends.primary.sanitize_tool_call_args, "Normalize historical tool-call arguments into JSON objects");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Context tokens");
                                 ui.add(egui::DragValue::new(&mut d.backends.primary.context_tokens).range(512..=1_000_000));
                                 ui.label("Max answer tokens");
                                 ui.add(egui::DragValue::new(&mut d.backends.primary.max_tokens).range(1..=32768));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Temperature (non-thinking)");
                                 ui.add(egui::DragValue::new(&mut d.backends.primary.temperature).range(0.0..=2.0).speed(0.05));
                                 ui.label("Thinking");
                                 ui.add(egui::DragValue::new(&mut d.backends.primary.thinking_temperature).range(0.0..=2.0).speed(0.05));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Connect timeout (ms)");
                                 ui.add(egui::DragValue::new(&mut d.backends.primary.connect_timeout_ms).range(50..=10000));
                                 ui.label("Request (ms)");
@@ -3778,7 +3809,7 @@ impl SaccadeApp {
                         .show(ui, |ui| {
                             ui.checkbox(&mut d.backends.escalation.enabled, "Enable the escalation backend");
                             ui.label(RichText::new("The primary backend stays the default; the gate or the primary's escalate tool can hand a turn over. It is never required online at startup.").small().weak());
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Test endpoint").clicked() {
                                     test_click = Some(EndpointRole::Escalation);
                                 }
@@ -3786,7 +3817,7 @@ impl SaccadeApp {
                                     ui.label(RichText::new(t).small().weak());
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Display label");
                                 opt_text(ui, &mut d.backends.escalation.display_name, "optional; falls back to model id");
                                 ui.label("Model");
@@ -3794,7 +3825,7 @@ impl SaccadeApp {
                             });
                             ui.label("Base URL (OpenAI-compatible; remote or local, may be a private host)");
                             ui.text_edit_singleline(&mut d.backends.escalation.base_url);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Chat path");
                                 ui.text_edit_singleline(&mut d.backends.escalation.chat_path);
                                 ui.label("Models path");
@@ -3808,7 +3839,7 @@ impl SaccadeApp {
                             }
                             ui.label("API key (optional; stored encrypted with Windows DPAPI, never in config.toml; the environment variable name above wins if both are set)");
                             ui.add(egui::TextEdit::singleline(&mut self.escalation_api_key_draft).password(true));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Reasoning effort parameter (empty = omit)");
                                 opt_text(ui, &mut d.backends.escalation.reasoning_effort_param, "field name");
                                 ui.label("Default effort");
@@ -3830,19 +3861,19 @@ impl SaccadeApp {
                             ui.checkbox(&mut d.backends.escalation.supports_return_to_primary_tool, "Offer return_to_primary to the escalation model");
                             ui.checkbox(&mut d.backends.escalation.supports_images, "Escalation model accepts images (off = images stripped with a notice)");
                             ui.checkbox(&mut d.backends.escalation.sanitize_tool_call_args, "Normalize historical tool-call arguments into JSON objects");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Connect timeout (ms)");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.connect_timeout_ms).range(100..=30000));
                                 ui.label("First token (ms)");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.first_token_timeout_ms).range(200..=600000));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Request (ms)");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.request_timeout_ms).range(5000..=3600000));
                                 ui.label("Stream idle (ms)");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.stream_idle_timeout_ms).range(500..=120000));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Temperature");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.temperature).speed(0.05).range(0.0..=2.0));
                                 ui.label("top_p");
@@ -3850,13 +3881,13 @@ impl SaccadeApp {
                                 ui.label("top_k (0 = omit)");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.top_k).range(0..=500));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Max tokens");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.max_tokens).range(256..=65536));
                                 ui.label("Retry max tokens");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.retry_max_tokens).range(256..=131072));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("History cap (tokens; 0 = full history)");
                                 ui.add(egui::DragValue::new(&mut d.backends.escalation.history_cap).range(0..=32768));
                             });
@@ -3904,7 +3935,7 @@ impl SaccadeApp {
                                 ui.label(RichText::new(format!("Launch problem: {e}")).small().color(Color32::from_rgb(240, 120, 100)));
                             }
                         }
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(!backend_busy, egui::Button::new("Start backend"))
                                 .on_hover_text("Start the backend with these values if it is not already running")
@@ -3932,7 +3963,7 @@ impl SaccadeApp {
                             let dec = &mut d.routing.decision;
                             ui.checkbox(&mut dec.enabled, "Ask the decision endpoint where each new turn should run");
                             ui.label(RichText::new("One lightweight POST with compact state and structured questions; skipped while the chat is sticky on the escalation backend, on manual retries, or while the breaker is open.").small().weak());
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Display label");
                                 opt_text(ui, &mut dec.display_name, "optional");
                                 ui.label("Model");
@@ -3941,13 +3972,13 @@ impl SaccadeApp {
                             ui.checkbox(&mut dec.allow_auto_pick_model, "Allow an empty model id (pick the first listed model)");
                             ui.label("Base URL");
                             ui.text_edit_singleline(&mut dec.base_url);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Gate endpoint");
                                 ui.text_edit_singleline(&mut dec.endpoint);
                                 ui.label("Models endpoint");
                                 ui.text_edit_singleline(&mut dec.models_endpoint);
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Test endpoint").clicked() {
                                     test_click = Some(EndpointRole::Decision);
                                 }
@@ -3961,7 +3992,7 @@ impl SaccadeApp {
                                 let wc = ui.visuals().warn_fg_color;
                                 ui.label(RichText::new(w).small().color(wc));
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Escalate threshold");
                                 ui.add(egui::DragValue::new(&mut dec.escalate_threshold).speed(0.01).range(0.10..=0.95));
                                 ui.label("Full-tools promote prob");
@@ -3969,7 +4000,7 @@ impl SaccadeApp {
                                 ui.label("Timeout (ms)");
                                 ui.add(egui::DragValue::new(&mut dec.timeout_ms).range(100..=30000));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Max state chars");
                                 ui.add(egui::DragValue::new(&mut dec.max_state_chars).range(200..=16000));
                                 ui.label("Probe interval (s)");
@@ -3981,7 +4012,7 @@ impl SaccadeApp {
                             ui.label("tool_tier instructions");
                             ui.text_edit_multiline(&mut dec.questions.tool_tier.instructions);
                             for key in ["none", "basic", "full"] {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(key);
                                     let mut v = dec.questions.tool_tier.criteria.get(key).cloned().unwrap_or_default();
                                     if ui.text_edit_singleline(&mut v).changed() {
@@ -3993,7 +4024,7 @@ impl SaccadeApp {
                             ui.label("initial_effort instructions");
                             ui.text_edit_multiline(&mut dec.questions.initial_effort.instructions);
                             for lvl in d.backends.escalation.reasoning_effort_levels.clone() {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(&lvl);
                                     let mut v = dec.questions.initial_effort.criteria.get(&lvl).cloned().unwrap_or_default();
                                     if ui.text_edit_singleline(&mut v).changed() {
@@ -4017,21 +4048,21 @@ impl SaccadeApp {
                                     ui.selectable_value(&mut r.offline_fallback_mode, config::OfflineMode::ErrorOnly, "Show the error and offer Retry only");
                                 });
                             ui.label("Tool tiers (comma-separated tool names; `full` accepts `*` for every registered tool)");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("none");
                                 let mut v = r.tool_tiers.none.join(", ");
                                 if ui.text_edit_singleline(&mut v).changed() {
                                     r.tool_tiers.none = split_list(&v);
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("basic");
                                 let mut v = r.tool_tiers.basic.join(", ");
                                 if ui.text_edit_singleline(&mut v).changed() {
                                     r.tool_tiers.basic = split_list(&v);
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("full");
                                 match &mut r.tool_tiers.full {
                                     config::TierTools::All => {
@@ -4048,14 +4079,14 @@ impl SaccadeApp {
                                     }
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Tier upgrades per turn");
                                 ui.add(egui::DragValue::new(&mut r.max_tier_upgrades_per_turn).range(0..=4));
                                 ui.label("Escalation hops per turn");
                                 ui.add(egui::DragValue::new(&mut r.max_escalations_per_turn).range(1..=4));
                             });
                             ui.label("Circuit breaker");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Failures to open");
                                 ui.add(egui::DragValue::new(&mut r.breaker.consecutive_failures_to_open).range(1..=10));
                                 ui.label("Open cooldown (ms)");
@@ -4063,7 +4094,7 @@ impl SaccadeApp {
                                 ui.label("Max cooldown (ms)");
                                 ui.add(egui::DragValue::new(&mut r.breaker.max_cooldown_ms).range(100..=600_000));
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Probe interval (ms)");
                                 ui.add(egui::DragValue::new(&mut r.breaker.probe_interval_ms).range(500..=120_000));
                                 ui.label("Probe timeout (ms)");
@@ -4087,7 +4118,7 @@ impl SaccadeApp {
                                 ui.selectable_value(&mut d.ui.theme, ThemeMode::Light, "Light");
                                 ui.selectable_value(&mut d.ui.theme, ThemeMode::System, "System");
                             });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Width");
                             ui.add(egui::DragValue::new(&mut d.ui.width).range(320.0..=1600.0));
                             ui.label("Max height");
@@ -4100,7 +4131,7 @@ impl SaccadeApp {
                         ui.label(
                             "Adds a per-user Run entry for the executable that is running now — move the .exe first, then save settings.",
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("New chat after being idle for");
                             ui.add(
                                 egui::DragValue::new(&mut d.ui.new_chat_after_minutes).range(0..=240),
@@ -4132,13 +4163,13 @@ impl SaccadeApp {
                                 ui.selectable_value(&mut d.screenshot.format, ScreenshotFormat::Jpeg, "JPEG");
                                 ui.selectable_value(&mut d.screenshot.format, ScreenshotFormat::Png, "PNG");
                             });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("JPEG quality");
                             ui.add(egui::DragValue::new(&mut d.screenshot.jpeg_quality).range(1..=100));
                             ui.label("Max edge (px)");
                             ui.add(egui::DragValue::new(&mut d.screenshot.max_edge).range(200..=8000));
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Max area");
                             let mut mp = d.screenshot.max_pixels as f32 / 1_048_576.0;
                             if ui
@@ -4156,7 +4187,7 @@ impl SaccadeApp {
                                 d.screenshot.max_pixels = (mp * 1_048_576.0).round() as u32;
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Gemma 4 visual tokens");
                             let label = |v: u32| match v {
                                 0 => "model default (280)".to_string(),
@@ -4176,11 +4207,11 @@ impl SaccadeApp {
                     ui.collapsing("History and privacy", |ui| {
                         ui.checkbox(&mut d.history.enabled, "Save conversations on this machine");
                         ui.checkbox(&mut d.history.ephemeral, "Ephemeral mode (never write conversations to disk)");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Keep for (days)");
                             ui.add(egui::DragValue::new(&mut d.history.retention_days).range(1..=3650));
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Send at most");
                             ui.add(egui::DragValue::new(&mut d.history.max_tokens).range(0..=8192));
                             ui.label("tokens of prior conversation (0 = no extra cap)");
@@ -4276,6 +4307,9 @@ impl SaccadeApp {
             })
             .collect();
         let p = Palette::of(ctx);
+        let viewport = ctx.content_rect().size();
+        let dialog = design::dialog_size(ctx, [480.0, 560.0]);
+        let history_scroll_h = (dialog[1] - 190.0).clamp(120.0, 380.0);
         egui::Window::new("History")
             .open(&mut open)
             .collapsible(false)
@@ -4283,9 +4317,11 @@ impl SaccadeApp {
             .title_bar(false)
             .movable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_size([480.0, 560.0])
+            .default_size(dialog)
+            .max_width((viewport.x - 12.0).max(280.0))
+            .max_height((viewport.y - 12.0).max(240.0))
             .show(ctx, |ui| {
-                ui.set_min_width(440.0);
+                ui.set_min_width((dialog[0] - 40.0).max(240.0));
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
@@ -4311,39 +4347,31 @@ impl SaccadeApp {
                 );
                 ui.add_space(6.0);
                 if metas.is_empty() {
-                    design::muted_card(ui, |ui| {
-                        ui.label(
-                            RichText::new("No saved conversations")
-                                .font(design::semibold(12.5))
-                                .color(p.foreground),
-                        );
-                        design::muted(
-                            ui,
-                            "Conversations will appear here after you send a message.",
-                        );
-                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("No saved conversations")
+                            .font(design::semibold(12.5))
+                            .color(p.foreground),
+                    );
+                    design::muted(
+                        ui,
+                        "Conversations will appear here after you send a message.",
+                    );
                 } else if filtered.is_empty() {
-                    design::muted_card(ui, |ui| {
-                        ui.label(
-                            RichText::new("No matching conversations")
-                                .font(design::semibold(12.5))
-                                .color(p.foreground),
-                        );
-                        design::muted(ui, "Try a different search term.");
-                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("No matching conversations")
+                            .font(design::semibold(12.5))
+                            .color(p.foreground),
+                    );
+                    design::muted(ui, "Try a different search term.");
                 } else {
                     egui::ScrollArea::vertical()
-                        .max_height(360.0)
+                        .max_height(history_scroll_h)
                         .show(ui, |ui| {
                             for m in &filtered {
-                                egui::Frame::NONE
-                                    .fill(p.card)
-                                    .stroke(egui::Stroke::new(1.0, p.border))
-                                    .corner_radius(egui::CornerRadius::same(design::RADIUS_MD))
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
                                                 let max_title =
                                                     (ui.available_width() - 132.0).max(80.0);
@@ -4395,8 +4423,7 @@ impl SaccadeApp {
                                                 },
                                             );
                                         });
-                                    });
-                                ui.add_space(2.0);
+                                design::separator(ui);
                             }
                         });
                 }
@@ -4473,9 +4500,8 @@ impl SaccadeApp {
                     );
                     egui::Frame::NONE
                         .fill(p.muted)
-                        .stroke(egui::Stroke::new(1.0, p.border))
                         .corner_radius(egui::CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(12, 9))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_max_width(max_w);
                             if !msg.images.is_empty() {
@@ -4516,46 +4542,15 @@ impl SaccadeApp {
                 });
             }
             Role::Assistant => {
-                design::card(ui, |ui| {
+                // Flat answer row: no surrounding card, no badge pile. The
+                // human route line and one details fold replace the old tiles.
+                ui.scope(|ui| {
                     ui.horizontal(|ui| {
-                        let (av, _) = ui.allocate_exact_size(
-                            egui::vec2(22.0, 22.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(
-                            av,
-                            egui::CornerRadius::same(design::RADIUS_SM),
-                            p.muted,
-                        );
-                        ui.painter().text(
-                            av.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "S",
-                            design::semibold(10.5),
-                            p.foreground,
-                        );
                         ui.label(
                             RichText::new("Assistant")
                                 .font(design::semibold(12.5))
                                 .color(p.foreground),
                         );
-                        if let Some(src) = msg.source.as_deref().filter(|s| !s.trim().is_empty())
-                        {
-                            design::badge(ui, src, BadgeTone::Outline);
-                        }
-                        if let Some(t) = &msg.trace {
-                            let live = self.busy && self.stream_msg == Some(idx);
-                            let mut badge = t.badge();
-                            if live {
-                                badge.push_str(" · streaming…");
-                            }
-                            let tone = if t.role.trim() == "escalation" {
-                                BadgeTone::Info
-                            } else {
-                                BadgeTone::Secondary
-                            };
-                            design::badge_with_dot(ui, &badge, tone, true);
-                        }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -4570,42 +4565,65 @@ impl SaccadeApp {
                         );
                     });
                     if let Some(t) = &msg.trace {
-                        if let Some(g) = &t.gate {
-                            ui.label(
-                                RichText::new(trace::gate_summary(g))
-                                    .font(design::regular(10.5))
+                        let live = self.busy && self.stream_msg == Some(idx);
+                        let mut line = t.human_summary();
+                        if live {
+                            line.push_str(" · streaming…");
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line)
+                                    .font(design::regular(11.5))
                                     .color(p.muted_foreground),
-                            );
+                            )
+                            .wrap(),
+                        );
+                        let details = t.human_detail_lines();
+                        if !details.is_empty() {
+                            egui::CollapsingHeader::new(
+                                RichText::new("How this was answered")
+                                    .font(design::regular(11.5))
+                                    .color(p.muted_foreground),
+                            )
+                            .id_salt(("answer-details", idx))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.indent(("answer-details-body", idx), |ui| {
+                                    for line in &details {
+                                        let heading = line.ends_with(':') && !line.contains(". ");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(line.as_str())
+                                                    .font(if heading {
+                                                        design::semibold(11.5)
+                                                    } else {
+                                                        design::regular(11.5)
+                                                    })
+                                                    .color(p.muted_foreground),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            });
                         }
-                        let mut lines = t.timeline_lines();
-                        if let Some(g) = &t.gate {
-                            lines.extend(g.detail_lines());
-                        }
-                        egui::CollapsingHeader::new(
-                            RichText::new("Routing trace")
+                    } else if let Some(src) = msg.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                        ui.label(
+                            RichText::new(src)
                                 .font(design::regular(11.5))
                                 .color(p.muted_foreground),
-                        )
-                        .id_salt(("trace", idx))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            design::muted_card(ui, |ui| {
-                                for line in &lines {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(line.as_str())
-                                                .font(design::mono(10.5))
-                                                .color(p.foreground),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            });
-                        });
+                        );
                     }
                     if let Some(n) = msg.notice.as_deref() {
                         ui.add_space(2.0);
-                        design::alert(ui, AlertTone::Warning, "Notice", Some(n));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(n)
+                                    .font(design::regular(11.5))
+                                    .color(p.warning),
+                            )
+                            .wrap(),
+                        );
                     }
                     if let Some(r) = &msg.reasoning {
                         if !r.trim().is_empty() {
@@ -4617,7 +4635,7 @@ impl SaccadeApp {
                             .id_salt(("reasoning", idx))
                             .default_open(false)
                             .show(ui, |ui| {
-                                design::muted_card(ui, |ui| {
+                                ui.indent(("reasoning-body", idx), |ui| {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(r.as_str())
@@ -4646,12 +4664,12 @@ impl SaccadeApp {
                         .id_salt(("call", idx, call.id.as_str()))
                         .default_open(false)
                         .show(ui, |ui| {
-                            design::muted_card(ui, |ui| {
+                            ui.indent(("call-body", idx, call.id.as_str()), |ui| {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(call.function.arguments.as_str())
                                             .font(design::mono(11.0))
-                                            .color(p.foreground),
+                                            .color(p.muted_foreground),
                                     )
                                     .wrap(),
                                 );
@@ -4784,7 +4802,7 @@ impl SaccadeApp {
                 });
             }
             Role::Tool => {
-                design::muted_card(ui, |ui| {
+                ui.indent(("tool-row", idx), |ui| {
                     if !msg.images.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             for im in &msg.images {
@@ -5047,21 +5065,25 @@ impl eframe::App for SaccadeApp {
         }
 
         let mut flm_clicked = false;
+        let mut prompt_screenshot = false;
         let mut header_selection = HeaderSelection::default();
         let header_p = Palette::of(ctx);
+        let narrow_header = ctx.content_rect().width() < 420.0;
+        let header_pad = if narrow_header { 8 } else { 12 };
         egui::Panel::top("header")
             .frame(
                 egui::Frame::NONE
                     .fill(header_p.card)
-                    .stroke(egui::Stroke::new(1.0, header_p.border))
-                    .inner_margin(egui::Margin::symmetric(12, 9)),
+                    .inner_margin(egui::Margin::symmetric(header_pad, if narrow_header { 6 } else { 8 })),
             )
             .show(root_ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                // Row 1: brand mark, title, and window/session actions.
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                // One quiet bar: brand mark, title (when there is room) and
+                // the window/session actions. No chips or separate tiles.
                 ui.horizontal(|ui| {
+                    let mark = if narrow_header { 24.0 } else { 28.0 };
                     let (mark_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(mark, mark), egui::Sense::hover());
                     ui.painter().rect_filled(
                         mark_rect,
                         egui::CornerRadius::same(design::RADIUS_MD),
@@ -5071,15 +5093,16 @@ impl eframe::App for SaccadeApp {
                         mark_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "S",
-                        design::semibold(14.5),
+                        design::semibold(if narrow_header { 12.5 } else { 14.5 }),
                         header_p.primary_foreground,
                     );
-                    ui.add_space(1.0);
-                    ui.label(
-                        RichText::new("Saccade")
-                            .font(design::semibold(15.0))
-                            .color(header_p.foreground),
-                    );
+                    if !narrow_header {
+                        ui.label(
+                            RichText::new("Saccade")
+                                .font(design::semibold(15.0))
+                                .color(header_p.foreground),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if header_button(ui, HeaderIcon::Close, None, "Hide (Esc)") {
                             self.dismiss(ctx);
@@ -5109,7 +5132,7 @@ impl eframe::App for SaccadeApp {
                     });
                 });
 
-                // Row 2: search mode, model selector and live decode speed.
+                // Search mode, model selector and live decode speed.
                 let (selection, _row_layout) = header_selector_row(
                     ui,
                     self.config.research.mode,
@@ -5122,24 +5145,29 @@ impl eframe::App for SaccadeApp {
                 );
                 header_selection = selection;
 
-                // Escalated/sticky session marker with a one-click return to primary.
+                // A single plain-language route line replaces the old stack of
+                // status tiles. It only appears when something needs saying.
                 let escalated_route = matches!(self.route, Route::Escalated);
                 let primary_label = config::backend_label(&self.config.backends.primary);
                 let esc_label_hdr = config::escalation_label(&self.config.backends.escalation);
                 if self.config.backends.escalation.enabled
                     && (self.conv.escalation.sticky || escalated_route)
                 {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let marker = if self.conv.escalation.sticky {
-                            format!("Sticky · {esc_label_hdr}")
+                            format!("Pinned to {esc_label_hdr}")
                         } else {
-                            format!("Escalated · {esc_label_hdr}")
+                            format!("Using {esc_label_hdr}")
                         };
-                        design::badge_with_dot(ui, &marker, BadgeTone::Info, true);
+                        ui.label(
+                            RichText::new(marker)
+                                .font(design::regular(11.5))
+                                .color(header_p.info),
+                        );
                         if design::button_sm(
                             ui,
                             &format!("Back to {primary_label}"),
-                            ButtonVariant::Outline,
+                            ButtonVariant::Ghost,
                         )
                         .on_hover_text(format!(
                             "Leave {esc_label_hdr} for this chat and reset the session date/effort"
@@ -5151,74 +5179,69 @@ impl eframe::App for SaccadeApp {
                     });
                 }
 
-                // Quiet status badges: breaker state, gate readiness, notices.
-                let show_breaker = self.config.backends.escalation.enabled;
-                let show_gate = self.config.routing.decision.enabled;
-                if show_breaker || show_gate || self.status.is_some() {
-                    ui.horizontal_wrapped(|ui| {
-                        if show_breaker {
-                            let (text, tone, dot) = match self.breaker_state() {
-                                Some(st) => {
-                                    let text = st.pill(&esc_label_hdr);
-                                    let (tone, dot) = match st {
-                                        BreakerUiState::Online { .. } => {
-                                            (BadgeTone::Success, true)
-                                        }
-                                        BreakerUiState::Offline { .. } => {
-                                            (BadgeTone::Destructive, true)
-                                        }
-                                        BreakerUiState::Disabled => (BadgeTone::Outline, false),
-                                        BreakerUiState::Unknown => (BadgeTone::Secondary, true),
-                                    };
-                                    (text, tone, dot)
-                                }
-                                None => (
-                                    format!("{esc_label_hdr}: checking…"),
-                                    BadgeTone::Secondary,
-                                    true,
-                                ),
-                            };
-                            design::badge_with_dot(ui, &text, tone, dot);
+                if self.config.backends.escalation.enabled {
+                    let breaker_note = match self.breaker_state() {
+                        Some(BreakerUiState::Offline { reason, retry_in_s }) => Some(format!(
+                            "{esc_label_hdr} offline — {} (retrying in {:.0}s)",
+                            trace::human_phrase(reason.as_str()),
+                            retry_in_s.max(0.0)
+                        )),
+                        Some(BreakerUiState::Unknown) => {
+                            Some(format!("{esc_label_hdr}: checking availability…"))
                         }
-                        if show_gate {
-                            let dec = &self.config.routing.decision;
-                            let dec_label = config::decision_label(dec);
-                            let (state, tone, dot) = match self
-                                .decision_cache
-                                .last
-                                .as_ref()
-                                .map(|r| r.status)
-                            {
-                                Some(decision::ProbeStatus::Ready) => {
-                                    ("ready", BadgeTone::Success, true)
-                                }
-                                Some(decision::ProbeStatus::Missing) => {
-                                    ("missing", BadgeTone::Warning, true)
-                                }
-                                Some(decision::ProbeStatus::Error) => {
-                                    ("error", BadgeTone::Destructive, true)
-                                }
-                                None => ("off", BadgeTone::Outline, false),
-                            };
-                            design::badge_with_dot(
-                                ui,
-                                &format!("{dec_label}: {state}"),
-                                tone,
-                                dot,
-                            );
-                        }
-                        if let Some(st) = self.status.clone() {
-                            ui.label(
-                                RichText::new(st)
+                        _ => None,
+                    };
+                    if let Some(note) = breaker_note {
+                        ui.label(
+                            RichText::new(note)
+                                .font(design::regular(11.5))
+                                .color(header_p.warning),
+                        );
+                    }
+                }
+                if self.config.routing.decision.enabled {
+                    if let Some(status) = self
+                        .decision_cache
+                        .last
+                        .as_ref()
+                        .map(|r| r.status)
+                    {
+                        match status {
+                            decision::ProbeStatus::Missing => {
+                                let dec_label = config::decision_label(&self.config.routing.decision);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Decision gate model {dec_label} is missing — routing without the gate"
+                                    ))
                                     .font(design::regular(11.5))
-                                    .color(header_p.muted_foreground),
-                            );
+                                    .color(header_p.warning),
+                                );
+                            }
+                            decision::ProbeStatus::Error => {
+                                ui.label(
+                                    RichText::new("Decision gate error — routing without the gate")
+                                        .font(design::regular(11.5))
+                                        .color(header_p.destructive),
+                                );
+                            }
+                            _ => {}
                         }
-                    });
+                    }
+                }
+                if let Some(st) = self.status.clone() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(st)
+                                .font(design::regular(11.5))
+                                .color(header_p.muted_foreground),
+                        )
+                        .wrap(),
+                    );
                 }
                 if let Some(err) = self.error.clone() {
                     design::alert(ui, AlertTone::Destructive, "Backend error", Some(&err));
                 }
+                design::separator(ui);
             });
         if let Some(mode) = header_selection.mode {
             self.config.research.mode = mode;
@@ -5246,19 +5269,26 @@ impl eframe::App for SaccadeApp {
             self.manual_flm_action(backend, true, ctx);
         }
         let chrome_p = Palette::of(ctx);
+        let narrow_composer = ctx.content_rect().width() < 420.0;
         egui::Panel::bottom("composer")
             .frame(
                 egui::Frame::NONE
                     .fill(chrome_p.background)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .inner_margin(egui::Margin::symmetric(
+                        if narrow_composer { 8 } else { 12 },
+                        if narrow_composer { 6 } else { 10 },
+                    )),
             )
             .show(root_ui, |ui| {
-                // Composer card: borderless textarea inside a shadcn Input-like surface.
+                // Composer card: borderless textarea inside one shadcn Input-like surface.
                 egui::Frame::NONE
                     .fill(chrome_p.card)
                     .stroke(egui::Stroke::new(1.0, chrome_p.border))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .corner_radius(egui::CornerRadius::same(if narrow_composer { 10 } else { 12 }))
+                    .inner_margin(egui::Margin::symmetric(
+                        if narrow_composer { 8 } else { 12 },
+                        if narrow_composer { 8 } else { 10 },
+                    ))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
 
@@ -5283,7 +5313,11 @@ impl eframe::App for SaccadeApp {
                                                     &mut self.image_textures,
                                                     ui,
                                                     att,
-                                                    egui::vec2(96.0, 54.0),
+                                                    if narrow_composer {
+                                                        egui::vec2(64.0, 40.0)
+                                                    } else {
+                                                        egui::vec2(96.0, 54.0)
+                                                    },
                                                 ) {
                                                     open_preview = Some(att.clone());
                                                 }
@@ -5365,24 +5399,36 @@ impl eframe::App for SaccadeApp {
                             self.focus_input = false;
                         }
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                             if self.busy {
                                 if design::button(ui, "Stop", ButtonVariant::Destructive).clicked()
                                 {
                                     self.cancel_stream(ctx);
                                 }
-                                design::badge_with_dot(
-                                    ui,
-                                    "Streaming",
-                                    BadgeTone::Info,
-                                    true,
-                                );
+                                if !narrow_composer {
+                                    design::muted(ui, "Streaming…");
+                                }
                             } else if design::button(ui, "Send", ButtonVariant::Default).clicked()
                                 || enter_pressed
                             {
                                 self.send(ctx);
                             }
-                            if design::button_sm(ui, "Paste image", ButtonVariant::Ghost)
+                            if design::button_sm(ui, "Screenshot", ButtonVariant::Outline)
+                                .on_hover_text("Capture the window behind Saccade and attach it")
+                                .clicked()
+                            {
+                                prompt_screenshot = true;
+                            }
+                            if design::button_sm(ui, "Attach", ButtonVariant::Ghost)
+                                .on_hover_text("Attach an image file")
+                                .clicked()
+                            {
+                                if let Some(path) = win::pick_image_file() {
+                                    self.attach_file_path(&path);
+                                }
+                            }
+                            if design::button_sm(ui, "Paste", ButtonVariant::Ghost)
                                 .on_hover_text("Attach the image on the clipboard")
                                 .clicked()
                             {
@@ -5403,103 +5449,103 @@ impl eframe::App for SaccadeApp {
                                     }
                                 }
                             }
-                            if design::button_sm(ui, "Attach image…", ButtonVariant::Outline)
-                                .clicked()
-                            {
-                                if let Some(path) = win::pick_image_file() {
-                                    self.attach_file_path(&path);
-                                }
-                            }
                         });
                     });
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    design::kbd(ui, "Enter");
-                    design::muted(ui, "send");
-                    design::kbd(ui, "Shift+Enter");
-                    design::muted(ui, "new line");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        design::muted(ui, "Drop an image to attach");
+                if !narrow_composer {
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        design::kbd(ui, "Enter");
+                        design::muted(ui, "send");
+                        design::kbd(ui, "Shift+Enter");
+                        design::muted(ui, "new line");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            design::muted(ui, "Drop an image to attach");
+                        });
                     });
-                });
+                }
             });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(chrome_p.background)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .inner_margin(egui::Margin::symmetric(
+                        if narrow_composer { 10 } else { 16 },
+                        if narrow_composer { 8 } else { 12 },
+                    )),
             )
             .show(root_ui, |ui| {
-                if self.conv.messages.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.20).clamp(12.0, 80.0));
-                        let (mark_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            mark_rect,
-                            egui::CornerRadius::same(12),
-                            chrome_p.muted,
-                        );
-                        ui.painter().rect_stroke(
-                            mark_rect,
-                            egui::CornerRadius::same(12),
-                            egui::Stroke::new(1.0, chrome_p.border),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            mark_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "S",
-                            design::semibold(22.0),
-                            chrome_p.foreground,
-                        );
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new("What can I help you with?")
-                                .font(design::semibold(19.0))
-                                .color(chrome_p.foreground),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Ask about anything on your screen, attach an image, or use a global shortcut below.",
-                                )
-                                .font(design::regular(12.5))
-                                .color(chrome_p.muted_foreground),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(14.0);
-                        for (label, shortcut) in [
-                            ("Open", &self.config.shortcuts.open),
-                            ("Screenshot", &self.config.shortcuts.screenshot),
-                            ("Solve this problem", &self.config.shortcuts.solve),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .font(design::regular(11.5))
-                                        .color(chrome_p.muted_foreground),
-                                );
-                                design::kbd(ui, shortcut);
-                            });
-                        }
-                    });
-                } else {
-                    let scroll = egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true);
-                    scroll.show(ui, |ui| {
-                        // Re-read the length each step: a message action (Retry on
-                        // escalation retry, truncation retry) can truncate the tail this frame.
-                        let mut idx = 0;
-                        while idx < self.conv.messages.len() {
-                            self.message_ui(ui, idx);
-                            idx += 1;
-                        }
-                    });
-                }
+                let avail_w = ui.available_width();
+                let content_w = avail_w.min(820.0);
+                let side_pad = ((avail_w - content_w) / 2.0).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            if self.conv.messages.is_empty() {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space((ui.available_height() * 0.16).clamp(8.0, 64.0));
+                                    ui.label(
+                                        RichText::new("S")
+                                            .font(design::semibold(26.0))
+                                            .color(chrome_p.muted_foreground),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("What can I help you with?")
+                                            .font(design::semibold(19.0))
+                                            .color(chrome_p.foreground),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Ask about anything on your screen, attach an image, or use a shortcut below.",
+                                            )
+                                            .font(design::regular(12.5))
+                                            .color(chrome_p.muted_foreground),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if !narrow_composer {
+                                        ui.add_space(12.0);
+                                        for (label, shortcut) in [
+                                            ("Open", &self.config.shortcuts.open),
+                                            ("Screenshot", &self.config.shortcuts.screenshot),
+                                            ("Solve this problem", &self.config.shortcuts.solve),
+                                        ] {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(label)
+                                                        .font(design::regular(11.5))
+                                                        .color(chrome_p.muted_foreground),
+                                                );
+                                                design::kbd(ui, shortcut);
+                                            });
+                                        }
+                                    }
+                                });
+                            } else {
+                                let scroll = egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .stick_to_bottom(true);
+                                scroll.show(ui, |ui| {
+                                    // Re-read the length each step: a message action (Retry on
+                                    // escalation retry, truncation retry) can truncate the tail this frame.
+                                    let mut idx = 0;
+                                    while idx < self.conv.messages.len() {
+                                        self.message_ui(ui, idx);
+                                        idx += 1;
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
             });
 
         // Confirmation for side-effecting tools (AlertDialog-style modal).
@@ -5573,6 +5619,9 @@ impl eframe::App for SaccadeApp {
             self.history_ui(ctx);
         }
         self.image_viewer_ui(ctx);
+        if prompt_screenshot {
+            self.prompt_screenshot(ctx);
+        }
 
         // Light repaint cadence only while a background tool is running.
         if self.awaiting_async_tool.is_some() {

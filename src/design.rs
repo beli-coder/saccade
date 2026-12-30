@@ -468,6 +468,20 @@ pub fn dialog_frame_for(ctx: &Context) -> Frame {
         })
 }
 
+/// Clamp a preferred dialog size to the current viewport with a small margin.
+/// This keeps the centered Settings/History dialogs usable in a narrow,
+/// phone-like window instead of spawning wider than the screen.
+pub fn dialog_size(ctx: &Context, preferred: [f32; 2]) -> [f32; 2] {
+    clamp_dialog_size(preferred, ctx.content_rect().size())
+}
+
+pub fn clamp_dialog_size(preferred: [f32; 2], viewport: egui::Vec2) -> [f32; 2] {
+    [
+        preferred[0].min((viewport.x - 24.0).max(280.0)),
+        preferred[1].min((viewport.y - 24.0).max(220.0)),
+    ]
+}
+
 pub fn separator(ui: &mut Ui) {
     ui.add_space(2.0);
     let p = Palette::of(ui.ctx());
@@ -787,8 +801,9 @@ pub fn tabs(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
         .corner_radius(CornerRadius::same(RADIUS_LG))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+            // Wrapped rather than clipped: four tabs overflow a phone-width window.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
                 for (i, label) in labels.iter().enumerate() {
                     let active = *selected == i;
                     let font = if active {
@@ -1074,6 +1089,16 @@ mod tests {
             ctx.style_of(Theme::Light).visuals.window_fill,
             Palette::for_dark(false).card
         );
+    }
+
+    #[test]
+    fn dialog_sizes_clamp_to_phone_like_viewports() {
+        let preferred = [680.0, 640.0];
+        assert_eq!(clamp_dialog_size(preferred, egui::vec2(360.0, 800.0)), [336.0, 640.0]);
+        assert_eq!(clamp_dialog_size(preferred, egui::vec2(320.0, 480.0)), [296.0, 456.0]);
+        assert_eq!(clamp_dialog_size(preferred, egui::vec2(1200.0, 900.0)), preferred);
+        // Very small viewports stay at a usable minimum rather than collapsing.
+        assert_eq!(clamp_dialog_size([480.0, 560.0], egui::vec2(200.0, 200.0)), [280.0, 220.0]);
     }
 
     #[test]
