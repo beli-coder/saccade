@@ -740,6 +740,10 @@ fn opt_text(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str) {
 
 impl SaccadeApp {
     fn new(ctx: &egui::Context, config: Config, warn: Option<String>, hidden: bool) -> Self {
+        // Captures read the screen, so Saccade's own show/hide must never be
+        // animated: a DWM fade is what showed up as a translucent ghost of the
+        // window inside the shot.
+        win::forbid_own_window_transitions();
         let config_path = config::config_path();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -2228,10 +2232,11 @@ impl SaccadeApp {
     /// capture is read from the screen, so an open Saccade window over the
     /// target's rectangle would end up in the shot instead of the content.
     fn grab_window(&mut self, hwnd: isize) -> Option<Capture> {
-        if self.visible {
-            self.visible = false;
-            win::hide_own_window_now();
-        }
+        // Hide unconditionally: the capture reads the screen, and a window that
+        // was re-shown by Win32 without egui knowing (or was mid-hide) must not
+        // end up in the shot. hide_own_window_now waits out the hide transition.
+        self.visible = false;
+        win::hide_own_window_now();
         win::capture_window(hwnd)
     }
 
@@ -2334,10 +2339,8 @@ impl SaccadeApp {
             Some((hwnd, _)) => self.grab_window(hwnd),
             None => {
                 // No remembered window: fall back to the monitor under the cursor.
-                if self.visible {
-                    self.visible = false;
-                    win::hide_own_window_now();
-                }
+                self.visible = false;
+                win::hide_own_window_now();
                 win::capture_monitor_at_cursor()
             }
         };

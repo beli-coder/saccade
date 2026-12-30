@@ -165,6 +165,7 @@ Launch normalization (pre-alpha.9): the executable field may be a bare program, 
 - **Near-zero idle cost.** Event-driven, sleeps when hidden, no polling, no timers.
 - **Native.** Rust and Win32; no Electron, no WebView, no embedded browser.
 - **Coherent native visual system.** A pure-egui design-token layer (`src/design.rs`) applies a shadcn/ui-inspired neutral zinc palette, light/dark tokens, typography, radii and reusable primitives (cards, buttons, badges, tabs, switches, alerts, dialogs) without HTML, CSS or JavaScript.
+- **Clean captures.** Screen captures hide Saccade first, forbid the DWM show/hide fade, and wait until the composited desktop has stopped changing where the window was, so the shot never shows a translucent ghost of the app.
 - **Phone-shaped by design.** The window is responsive from 320 px wide: the header sheds its wordmark, composer actions wrap, dialogs clamp to the viewport, settings tabs wrap, and conversation text stays in a readable centered column when the window expands wide.
 - **Local by default and only.** The initial release targets one backend: FastFlowLM on the AMD XDNA2 NPU, via an OpenAI-compatible API on `127.0.0.1`. No accounts, subscriptions, telemetry, analytics, ads, or cloud dependencies.
 - **Screen awareness on request only.** Capture happens only after an explicit user action. No continuous recording, no background screen analysis.

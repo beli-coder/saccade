@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -667,6 +667,7 @@ pub fn spawn_region_selector() {
                 return;
             }
             SetLayeredWindowAttributes(hwnd, 0, 120, LWA_ALPHA);
+            forbid_transitions(hwnd);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             UpdateWindow(hwnd);
@@ -680,7 +681,9 @@ pub fn spawn_region_selector() {
             let rect = overlay_state().lock().unwrap().rect;
             match rect {
                 Some((x, y, w, h)) => {
-                    std::thread::sleep(Duration::from_millis(40));
+                    // The selector overlay has just been destroyed; wait for the
+                    // composed desktop to stop changing before reading the region.
+                    settle_after_hide(x, y, w, h);
                     match capture_rect(x, y, w, h) {
                         Ok(image) => dispatch(PlatformEvent::RegionResult(Some(Capture {
                             image,
@@ -1352,23 +1355,41 @@ pub fn is_own_window(hwnd: isize) -> bool {
     !own.is_null() && own as isize == hwnd
 }
 
-/// Hide Saccade's window immediately with Win32, wait until it is really
-/// invisible, then flush the desktop compositor so a following screen capture
-/// cannot contain Saccade's own window. The egui `Visible(false)` viewport
-/// command is applied asynchronously and was the reason captures still showed
-/// Saccade.
+/// Hide Saccade's window immediately with Win32, then wait until the desktop
+/// compositor has stopped drawing it. Three things made captures contain
+/// Saccade's own window: the egui `Visible(false)` viewport command is applied
+/// asynchronously, DWM fades a window out when it is hidden (the fade-out was
+/// the translucent ghost in the shot), and a single `DwmFlush` only waits for
+/// the next presented frame, not for the end of that fade. So: forbid the
+/// transition on our window, hide it, then sample the composited pixels where
+/// the window used to be until two consecutive frames agree.
 pub fn hide_own_window_now() -> bool {
     unsafe {
         let hwnd = find_own_window();
         if hwnd.is_null() {
             return false;
         }
+        let mut rect: RECT = std::mem::zeroed();
+        let have_rect = GetWindowRect(hwnd, &mut rect) != 0;
+        forbid_transitions(hwnd);
         ShowWindow(hwnd, SW_HIDE);
-        for _ in 0..60 {
+        for _ in 0..80 {
             if IsWindowVisible(hwnd) == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if have_rect {
+            let (x, y, w, h) = clamp_to_virtual_screen(
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+            if w >= 8 && h >= 8 {
+                settle_after_hide(x, y, w, h);
+                return true;
+            }
         }
         let _ = DwmFlush();
         std::thread::sleep(Duration::from_millis(40));
@@ -1376,6 +1397,76 @@ pub fn hide_own_window_now() -> bool {
         true
     }
 }
+
+/// Ask DWM never to animate Saccade's own window: an animated show or hide is
+/// what a screen capture must not race against.
+fn forbid_transitions(hwnd: HWND) {
+    unsafe {
+        let disable: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            &disable as *const i32 as *const core::ffi::c_void,
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Set the no-transition attribute on Saccade's window as soon as it exists, so
+/// the very first hide is already instant. Called once at startup.
+pub fn forbid_own_window_transitions() -> bool {
+    unsafe {
+        let hwnd = find_own_window();
+        if hwnd.is_null() {
+            return false;
+        }
+        forbid_transitions(hwnd);
+        true
+    }
+}
+
+/// Wait until the composited desktop no longer changes where Saccade was.
+/// Probes an interior patch of the old window rectangle: a fade changes the
+/// whole window's opacity uniformly, so a small patch detects it while costing
+/// a fraction of a full read-back.
+fn settle_after_hide(x: i32, y: i32, w: i32, h: i32) {
+    let pw = w.min(192);
+    let ph = h.min(192);
+    let px = x + (w - pw) / 2;
+    let py = y + (h - ph) / 2;
+    let start = Instant::now();
+    let mut prev: Option<Vec<u8>> = None;
+    loop {
+        unsafe {
+            let _ = DwmFlush();
+        }
+        std::thread::sleep(Duration::from_millis(12));
+        let cur = match capture_rect(px, py, pw, ph) {
+            Ok(img) => img.into_raw(),
+            Err(_) => return,
+        };
+        if let Some(p) = prev.as_deref() {
+            if !super::settle_keep_waiting(
+                p,
+                &cur,
+                start.elapsed().as_millis() as u64,
+                SETTLE_MIN_MS,
+                SETTLE_MAX_MS,
+            ) {
+                return;
+            }
+        }
+        prev = Some(cur);
+    }
+}
+
+/// Minimum time to sample the compositor, so agreement between two frames is
+/// judged across several presented frames rather than one lucky pair.
+const SETTLE_MIN_MS: u64 = 60;
+
+/// Upper bound for waiting on the compositor; reached only if the underlying
+/// desktop keeps changing on its own (video, blinking caret).
+const SETTLE_MAX_MS: u64 = 400;
 
 /// Bring Saccade's own window to the foreground and give it keyboard focus.
 /// Returns true when it ends up as the foreground window.
