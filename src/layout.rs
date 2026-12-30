@@ -35,6 +35,44 @@ pub struct ChromePlan {
     pub composer_rows: usize,
 }
 
+/// Center a fixed-width conversation column inside `ui` and give it the full
+/// remaining height of the panel.
+///
+/// The height is read *before* entering the horizontal wrapper on purpose.
+/// Inside a horizontal `Ui`, `available_height()` reports the height of the row
+/// laid out so far (~20 px for a label), not the panel's height — sizing the
+/// column from it inside the wrapper shrank the conversation to a thin strip at
+/// the top of the panel while the rest of the panel stayed empty (the
+/// "chat doesn't reach the prompt" bug).
+///
+/// Returns whatever `add` returns.
+pub fn conversation_column<R>(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let avail_w = ui.available_width();
+    let avail_h = ui.available_height();
+    let content_w = avail_w.min(max_width);
+    let side_pad = ((avail_w - content_w) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_w, avail_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(content_w);
+                add(ui)
+            },
+        )
+        .inner
+    })
+    .inner
+}
+
 pub fn chrome_plan(width: f32, height: f32) -> ChromePlan {
     let narrow = width < NARROW_WIDTH;
     let tight = height < TIGHT_HEIGHT;

@@ -5513,19 +5513,8 @@ impl eframe::App for SaccadeApp {
                     )),
             )
             .show(root_ui, |ui| {
-                let avail_w = ui.available_width();
-                let content_w = avail_w.min(820.0);
-                let side_pad = ((avail_w - content_w) / 2.0).max(0.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if side_pad > 0.0 {
-                        ui.add_space(side_pad);
-                    }
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(content_w, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            if self.conv.messages.is_empty() {
+                crate::layout::conversation_column(ui, 820.0, |ui| {
+                    if self.conv.messages.is_empty() {
                                 ui.vertical_centered(|ui| {
                                     ui.add_space((ui.available_height() * 0.16).clamp(8.0, 64.0));
                                     ui.label(
@@ -5581,8 +5570,6 @@ impl eframe::App for SaccadeApp {
                                     }
                                 });
                             }
-                        },
-                    );
                 });
             });
 
