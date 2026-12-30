@@ -9,6 +9,7 @@
 
 pub mod attachments;
 pub mod bench;
+pub mod brand;
 pub mod bundled_python;
 pub mod chat;
 pub mod citations;
@@ -22,12 +23,12 @@ pub mod fastpath;
 pub mod header;
 pub mod flm;
 pub mod latex;
+pub mod layout;
 pub mod logging;
 pub mod math;
 pub mod perf;
 pub mod plot_spec;
 pub mod provider;
-pub mod layout;
 pub mod remote_health;
 pub mod research;
 pub mod shortcuts;

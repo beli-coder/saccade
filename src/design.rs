@@ -925,15 +925,59 @@ pub enum AlertTone {
     Success,
 }
 
-/// A compact inline alert: tinted bordered card with a colored dot, title and
-/// optional description. Returns the inner response of its content.
+/// Paint the alert badge glyph as vectors (no symbol-font dependency).
+fn paint_alert_glyph(painter: &egui::Painter, c: egui::Pos2, tone: AlertTone, color: Color32) {
+    match tone {
+        AlertTone::Info => {
+            painter.circle_filled(egui::pos2(c.x, c.y - 2.1), 0.9, color);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x, c.y - 0.4),
+                    egui::pos2(c.x, c.y + 2.3),
+                ],
+                Stroke::new(1.6, color),
+            );
+        }
+        AlertTone::Warning | AlertTone::Destructive => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    egui::pos2(c.x, c.y - 3.5),
+                    egui::pos2(c.x + 3.8, c.y + 2.7),
+                    egui::pos2(c.x - 3.8, c.y + 2.7),
+                ],
+                Stroke::new(1.4, color),
+            ));
+            painter.line_segment(
+                [
+                    egui::pos2(c.x, c.y - 1.3),
+                    egui::pos2(c.x, c.y + 0.8),
+                ],
+                Stroke::new(1.5, color),
+            );
+            painter.circle_filled(egui::pos2(c.x, c.y + 1.85), 0.75, color);
+        }
+        AlertTone::Success => {
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - 3.4, c.y + 0.2),
+                    egui::pos2(c.x - 1.0, c.y + 2.6),
+                    egui::pos2(c.x + 3.5, c.y - 2.6),
+                ],
+                Stroke::new(1.7, color),
+            ));
+        }
+    }
+}
+
+/// A compact inline alert: tinted bordered card with a colored glyph badge,
+/// title and optional description. Returns the inner response of its content.
 pub fn alert(ui: &mut Ui, tone: AlertTone, title: &str, description: Option<&str>) {
     let p = Palette::of(ui.ctx());
-    let (accent, icon) = match tone {
-        AlertTone::Info => (p.info, "i"),
-        AlertTone::Warning => (p.warning, "!"),
-        AlertTone::Destructive => (p.destructive, "!"),
-        AlertTone::Success => (p.success, "✓"),
+    let accent = match tone {
+        AlertTone::Info => p.info,
+        AlertTone::Warning => p.warning,
+        AlertTone::Destructive => p.destructive,
+        AlertTone::Success => p.success,
     };
     let available = ui.available_width();
     Frame::NONE
@@ -949,13 +993,7 @@ pub fn alert(ui: &mut Ui, tone: AlertTone, title: &str, description: Option<&str
                 let (dot_rect, _) =
                     ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 7.0, alpha(accent, 46));
-                ui.painter().text(
-                    dot_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    icon,
-                    semibold(10.0),
-                    accent,
-                );
+                paint_alert_glyph(ui.painter(), dot_rect.center(), tone, accent);
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(title)

@@ -409,6 +409,7 @@ pub fn run(hidden: bool) -> eframe::Result {
             .with_inner_size([config.ui.width, config.ui.max_height.min(900.0)])
             .with_min_inner_size([320.0, 240.0])
             .with_visible(!hidden)
+            .with_icon(crate::brand::icon_data(64))
             .with_always_on_top(),
         ..Default::default()
     };
@@ -5683,7 +5684,7 @@ fn paint_icon(
     rect: egui::Rect,
     icon: HeaderIcon,
     fg: Color32,
-    bg: Color32,
+    _bg: Color32,
 ) {
     let c = rect.center();
     let stroke = egui::Stroke::new(1.7, fg);
@@ -5719,31 +5720,31 @@ fn paint_icon(
             painter.line_segment([tip, egui::pos2(tip.x + 0.6, tip.y - 3.6)], stroke);
         }
         HeaderIcon::Settings => {
-            // Three horizontal sliders with knobs.
-            for (dy, knob) in [(-4.6f32, 2.6f32), (0.0, -2.2), (4.6, 1.2)] {
-                let y = c.y + dy;
-                let kx = c.x + knob;
-                painter.line_segment([egui::pos2(c.x - r, y), egui::pos2(kx - 2.4, y)], stroke);
-                painter.line_segment([egui::pos2(kx + 2.4, y), egui::pos2(c.x + r, y)], stroke);
-                painter.circle(egui::pos2(kx, y), 2.4, bg, stroke);
+            // A proper cog: an open ring with eight radial teeth.
+            let ring_r = 3.5f32;
+            let tooth_outer = 6.5f32;
+            let cog_stroke = egui::Stroke::new(1.8, fg);
+            painter.circle_stroke(c, ring_r, cog_stroke);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let (sin, cos) = a.sin_cos();
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x + ring_r * cos, c.y + ring_r * sin),
+                        egui::pos2(c.x + tooth_outer * cos, c.y + tooth_outer * sin),
+                    ],
+                    cog_stroke,
+                );
             }
         }
     }
 }
 
-/// The brand tile ("S") painted as a filled rounded square.
+/// The brand mark: a vector eye in a rounded tile (see [`crate::brand`]).
 fn header_mark(ui: &mut egui::Ui, size: f32) {
     let p = Palette::of(ui.ctx());
     let (mark_rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(mark_rect, egui::CornerRadius::same(design::RADIUS_MD), p.primary);
-    ui.painter().text(
-        mark_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "S",
-        design::semibold(if size < 28.0 { 12.5 } else { 14.5 }),
-        p.primary_foreground,
-    );
+    crate::brand::paint_mark(ui.painter(), mark_rect, p.primary, p.primary_foreground);
 }
 
 fn header_button(

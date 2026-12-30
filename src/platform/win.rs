@@ -705,6 +705,74 @@ pub fn spawn_region_selector() {
 // Hotkey + tray thread
 // ---------------------------------------------------------------------------
 
+/// Build the tray HICON from the Saccade brand mark. Returns null on failure so
+/// the caller can fall back to the stock application icon.
+unsafe fn brand_tray_icon() -> HICON {
+    let size = 32u32;
+    let rgba = crate::brand::icon_rgba(size);
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = size as i32;
+    bmi.bmiHeader.biHeight = -(size as i32); // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut c_void = null_mut();
+    let color = CreateDIBSection(
+        null_mut(),
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        null_mut(),
+        0,
+    );
+    if color.is_null() || bits.is_null() {
+        return null_mut();
+    }
+    let px_count = (size as usize) * (size as usize);
+    let dst = std::slice::from_raw_parts_mut(bits as *mut u8, px_count * 4);
+    for (i, px) in rgba.chunks_exact(4).enumerate() {
+        let a = px[3] as u32;
+        // 32bpp DIB icon pixels are BGRA with premultiplied alpha.
+        dst[i * 4] = (px[2] as u32 * a / 255) as u8;
+        dst[i * 4 + 1] = (px[1] as u32 * a / 255) as u8;
+        dst[i * 4 + 2] = (px[0] as u32 * a / 255) as u8;
+        dst[i * 4 + 3] = a as u8;
+    }
+    // AND mask: 1 = transparent; rows of a 1bpp bitmap are 2-byte aligned.
+    let row_bytes = ((size as usize).div_ceil(16)) * 2;
+    let mut mask_bits = vec![0u8; row_bytes * size as usize];
+    for y in 0..size as usize {
+        for x in 0..size as usize {
+            if rgba[(y * size as usize + x) * 4 + 3] < 128 {
+                mask_bits[y * row_bytes + x / 8] |= 1 << (7 - (x % 8));
+            }
+        }
+    }
+    let mask = CreateBitmap(
+        size as i32,
+        size as i32,
+        1,
+        1,
+        mask_bits.as_ptr() as *const c_void,
+    );
+    if mask.is_null() {
+        DeleteObject(color as HGDIOBJ);
+        return null_mut();
+    }
+    let info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(mask as HGDIOBJ);
+    DeleteObject(color as HGDIOBJ);
+    icon
+}
+
 const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
 const HOTKEY_RETRY_TIMER: usize = 1;
 const HOTKEY_MAX_ATTEMPTS: u32 = 10;
@@ -942,13 +1010,18 @@ pub fn spawn_platform_thread(
 
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         let mut tray_added = false;
+        let brand_icon = if tray_enabled { brand_tray_icon() } else { null_mut() };
         if tray_enabled {
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = TRAY_CALLBACK_MSG;
-            nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            nid.hIcon = if brand_icon.is_null() {
+                LoadIconW(null_mut(), IDI_APPLICATION)
+            } else {
+                brand_icon
+            };
             let tip: Vec<u16> = "Saccade — Alt+Q to open".encode_utf16().collect();
             for (i, ch) in tip.iter().take(127).enumerate() {
                 nid.szTip[i] = *ch;
@@ -964,6 +1037,9 @@ pub fn spawn_platform_thread(
 
         if tray_added {
             Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        if !brand_icon.is_null() {
+            DestroyIcon(brand_icon);
         }
     });
     // Give the thread a moment to register before returning, but never block long.
