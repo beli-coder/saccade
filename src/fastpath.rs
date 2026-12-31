@@ -885,6 +885,17 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_web_search_call_with_json_string_argument_recovers() {
+        // Nemotron on FLM wrote this exact line as chat text on a none-tier turn.
+        let tools = fake_tools();
+        let content = r#"web_search{query: "why do not all ai companies use npus for power efficiency"}"#;
+        let c = recover_plaintext_tool_call(content, &tools).unwrap();
+        assert_eq!(c.function.name, "web_search");
+        let args: Value = serde_json::from_str(&c.function.arguments).unwrap();
+        assert_eq!(args["query"], "why do not all ai companies use npus for power efficiency");
+    }
+
+    #[test]
     fn plaintext_tool_call_fallback_is_strict() {
         let tools = crate::tools::specs();
         // Empty-argument call (required list empty).

@@ -1662,9 +1662,7 @@ impl SaccadeApp {
                                 Route::Escalated => None,
                             };
                             let specs: Vec<Value> = match tier_arg {
-                                Some((tier, inc)) => {
-                                    self.tool_tiers().specs_for_turn(tier, inc).as_ref().clone()
-                                }
+                                Some((tier, inc)) => self.tool_tiers().recovery_specs(tier, inc),
                                 None => Vec::new(),
                             };
                             // Structured JSON recovery first; then the strict
@@ -2808,10 +2806,32 @@ impl SaccadeApp {
                 logging::info(&format!("tool-call arguments sanitized: repaired={fixed}"));
             }
         }
+        // The research addendum tells the model the web tools are available.
+        // Only include it when this turn's tier actually carries a research
+        // spec; otherwise the model would be told to search without being
+        // given web_search and may write a plaintext call instead.
+        let research_prompt_mode = if tools_enabled
+            && tool_specs
+                .as_ref()
+                .map(|specs| {
+                    specs.iter().any(|s| {
+                        s.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(crate::research::is_research_tool)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        {
+            self.config.research.mode
+        } else {
+            config::SearchMode::Offline
+        };
         let mut system_prompt = crate::chat::build_system_prompt(
             &self.config.system_prompt,
             tools_enabled,
-            if tools_enabled { self.config.research.mode } else { config::SearchMode::Offline },
+            research_prompt_mode,
         );
         if self.synthesis_turn {
             system_prompt.push_str("\n\n");

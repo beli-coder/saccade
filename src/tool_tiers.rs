@@ -39,6 +39,10 @@ pub struct ToolTiers {
     full_stripped: TierBlob,
     pub max_upgrades: u32,
     pub escalate_available: bool,
+    /// Every registered tool for this configuration (all tiers, including
+    /// research tools when the research mode is on). Used only to recognize
+    /// exact plaintext tool calls from a narrower tier.
+    registered: Arc<Vec<Value>>,
 }
 
 fn spec_name(v: &Value) -> Option<&str> {
@@ -110,6 +114,7 @@ impl ToolTiers {
                 full_stripped: empty(ToolTier::Full),
                 max_upgrades,
                 escalate_available,
+                registered: Arc::new(Vec::new()),
             };
         }
         let tiers = &routing.tool_tiers;
@@ -157,6 +162,7 @@ impl ToolTiers {
             full_stripped: TierBlob { tier: ToolTier::Full, specs: f_strip_specs, bytes: f_strip_bytes },
             max_upgrades,
             escalate_available,
+            registered: Arc::new(all_specs.to_vec()),
         }
     }
 
@@ -185,6 +191,27 @@ impl ToolTiers {
             }
         };
         Arc::clone(&blob.specs)
+    }
+
+    /// Specs a plaintext-recovery pass may accept: the turn's advertised tier
+    /// specs plus every registered tool for this configuration. A local model
+    /// can write `web_search{...}` even when the decision gate picked a tier
+    /// that did not carry that spec (the system prompt still mentions research
+    /// tools); the call names a real, enabled tool with valid arguments, so it
+    /// is safe to run it through the normal tool path. Not pre-serialized
+    /// because recovery only runs on a rare text-only reply.
+    pub fn recovery_specs(&self, tier: ToolTier, include_escalate: bool) -> Vec<Value> {
+        let mut out: Vec<Value> = (*self.specs_for_turn(tier, include_escalate)).clone();
+        for spec in self.registered.iter() {
+            let dup = match spec_name(spec) {
+                Some(name) => out.iter().any(|s| spec_name(s) == Some(name)),
+                None => false,
+            };
+            if !dup {
+                out.push(spec.clone());
+            }
+        }
+        out
     }
 
     /// Tier names in widening order; `ok` when `to` is wider than `from`.
@@ -313,6 +340,30 @@ mod tests {
     }
 
     #[test]
+    fn none_tier_plaintext_web_search_recovers_with_registered_specs() {
+        // The exact Nemotron leak: decision gate picked tier none, the prompt
+        // still said research tools were available, and the model wrote the
+        // call as text. Tier specs alone reject it; recovery specs accept it.
+        let mut all_real = crate::tools::specs_for(&crate::config::ToolsConfig::default());
+        all_real.extend(crate::research::specs());
+        let t = ToolTiers::build(&RoutingConfig::default(), &all_real, true, true);
+        let content =
+            r#"web_search{query: "why do not all ai companies use npus for power efficiency"}"#;
+        let tier_specs = t.specs_for_turn(ToolTier::None, true);
+        assert!(crate::fastpath::recover_plaintext_tool_call(content, &tier_specs).is_none());
+        let rec = t.recovery_specs(ToolTier::None, true);
+        let call = crate::fastpath::recover_plaintext_tool_call(content, &rec).unwrap();
+        assert_eq!(call.function.name, "web_search");
+        assert!(call.function.arguments.contains("why do not all ai companies use npus"));
+        // A tool outside the registered set still never matches.
+        assert!(crate::fastpath::recover_plaintext_tool_call(
+            r#"delete_everything{path: "C:/"}"#,
+            &rec
+        )
+        .is_none());
+    }
+
+    #[test]
     fn tiers_are_built_from_config_with_escape_hatches() {
         let mut routing = RoutingConfig::default();
         routing.tool_tiers.none = vec![];
@@ -333,6 +384,26 @@ mod tests {
         assert_eq!(names(&t2.blob(ToolTier::Full).specs), vec!["open_url", "calculator"]);
         assert!(!names(&t2.blob(ToolTier::None).specs).contains(&REQUEST_MORE_TOOLS_TOOL));
         assert!(!names(&t2.blob(ToolTier::Basic).specs).contains(&"escalate_reasoning"));
+
+        // Plaintext recovery recognizes registered tools a narrow tier did
+        // not advertise (Nemotron wrote web_search{...} on a none-tier turn).
+        let t4 = ToolTiers::build(&RoutingConfig::default(), &all(), true, true);
+        let none_specs = t4.specs_for_turn(ToolTier::None, true);
+        let none_names = names(&none_specs);
+        assert!(!none_names.contains(&"web_search"));
+        let rec = t4.recovery_specs(ToolTier::None, true);
+        let rec_names = names(&rec);
+        assert!(rec_names.contains(&"web_search"), "{rec_names:?}");
+        assert!(rec_names.contains(&"calculator"));
+        assert!(rec_names.contains(&REQUEST_MORE_TOOLS_TOOL));
+        // No duplicate specs, and tools disabled -> nothing to recover.
+        let mut sorted = rec_names.clone();
+        sorted.sort_unstable();
+        let total = sorted.len();
+        sorted.dedup();
+        assert_eq!(sorted.len(), total);
+        let t5 = ToolTiers::build(&RoutingConfig::default(), &all(), false, true);
+        assert!(t5.recovery_specs(ToolTier::Full, true).is_empty());
 
         // Tools disabled -> every tier empty.
         let t3 = ToolTiers::build(&routing, &all(), false, true);

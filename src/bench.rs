@@ -1671,6 +1671,8 @@ pub struct PrimaryBuild {
     pub system_prompt: String,
     pub trimmed: Vec<ChatMessage>,
     pub tool_specs: Option<Arc<Vec<Value>>>,
+    /// Tier specs plus every registered tool (plaintext recovery only).
+    pub recovery_specs: Vec<Value>,
     pub tool_names_sent: Vec<String>,
     pub tools_enabled: bool,
     pub params: ChatParams,
@@ -1710,6 +1712,11 @@ pub fn build_primary_request(
     } else {
         None
     };
+    let recovery_specs: Vec<Value> = if tools_enabled {
+        tiers.recovery_specs(tier, include_escalate)
+    } else {
+        Vec::new()
+    };
     perf.schema_ns = t_schema.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     let (think_param, think_on, think_off, reasoning) = b.thinking_request(force_think);
     let temperature = b.effective_temperature(reasoning);
@@ -1721,11 +1728,26 @@ pub fn build_primary_request(
         tool_tiers::sanitize_history(&mut history);
         perf.sanitize_ns = t_san.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     }
-    let mut system_prompt = chat::build_system_prompt(
-        &cfg.system_prompt,
-        tools_enabled,
-        if tools_enabled { cfg.research.mode } else { SearchMode::Offline },
-    );
+    // Mirror the GUI: the research addendum only when a research spec is in
+    // this turn's tool list.
+    let research_mode = if tool_specs
+        .as_ref()
+        .map(|specs| {
+            specs.iter().any(|sp| {
+                sp.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .map(crate::research::is_research_tool)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+    {
+        cfg.research.mode
+    } else {
+        SearchMode::Offline
+    };
+    let mut system_prompt = chat::build_system_prompt(&cfg.system_prompt, tools_enabled, research_mode);
     if synthesis {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(FINAL_SYNTHESIS_PROMPT);
@@ -1848,6 +1870,7 @@ pub fn build_primary_request(
         system_prompt,
         trimmed,
         tool_specs,
+        recovery_specs,
         tool_names_sent,
         tools_enabled,
         params,
@@ -1967,6 +1990,7 @@ impl BenchRunner {
         let sampling_log = build.sampling_log;
         let outbound_log = build.outbound_log;
         let tool_specs = build.tool_specs;
+        let recovery_specs = build.recovery_specs;
         let tools_enabled = build.tools_enabled;
         out.outbound_body_bytes = build.body.len();
         if let Ok(payload) = serde_json::from_slice::<Value>(&build.body) {
@@ -2033,7 +2057,11 @@ impl BenchRunner {
         if let Some(u) = &out.usage_raw {
             logging::info(&u.log_line());
         }
-        let specs_slice: &[Value] = tool_specs.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
+        let specs_slice: &[Value] = if recovery_specs.is_empty() {
+            &[]
+        } else {
+            recovery_specs.as_slice()
+        };
         post_process_primary(
             &mut out,
             specs_slice,
