@@ -82,6 +82,20 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:52625/v1";
 /// empty) from the first id the configured endpoint reports on its models path.
 pub const DEFAULT_MODEL: &str = "";
 
+/// Default escalation route: the Glimmer router (one OpenAI-compatible route in
+/// front of ron and richard, serving `glimmer-1.5-30b`). Escalated turns stay
+/// on it for the rest of the chat (`sticky_after_escalation`).
+pub const DEFAULT_ESCALATION_BASE_URL: &str = "http://100.115.202.41:18080/v1";
+pub const DEFAULT_ESCALATION_MODEL: &str = "glimmer-1.5-30b";
+pub const DEFAULT_ESCALATION_LABEL: &str = "Glimmer 1.5";
+/// The direct ron-only Glimmer route used before the router existed; configs
+/// that still point there are migrated to the router.
+pub const LEGACY_RON_GLIMMER_BASE_URL: &str = "http://100.123.186.87:8080/v1";
+pub const LEGACY_RON_GLIMMER_MODEL: &str = "glimmer-gsq-rco-iq2_xs";
+/// The placeholder escalation endpoint shipped before the router became the
+/// default; a config still carrying it untouched is upgraded.
+pub const LEGACY_DEFAULT_ESCALATION_BASE_URL: &str = "http://localhost:8001/v1";
+
 /// Screenshot caps from prealpha.19 onward: a 2K target (2560 px long edge,
 /// at most 4,096,000 px = 2560x1600). FLM's 2K benchmark resolution is
 /// 2560x1440; the area cap also lets a 16:10 2K screen pass through untouched.
@@ -179,7 +193,7 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 15;
+pub const CONFIG_VERSION: u32 = 16;
 
 /// Shipped `needs_escalation` question through config v14. Replaced by the
 /// v15 default only when unchanged.
@@ -427,6 +441,46 @@ impl Config {
                 self.routing.decision.escalate_threshold = 0.30;
             }
             self.version = 15;
+        }
+        if self.version < 16 {
+            // Version 15 -> 16: the default escalation route is the Glimmer
+            // router (ron -> richard, model `glimmer-1.5-30b`) with sticky
+            // routing, replacing the direct ron-only Glimmer route
+            // (`100.123.186.87:8080`, `glimmer-gsq-rco-iq2_xs`) and the older
+            // untouched localhost placeholder. Only those two shapes migrate;
+            // any other configured escalation endpoint survives.
+            let e = &mut self.backends.escalation;
+            let base = e.base_url.trim().trim_end_matches('/');
+            let ron_only = base == LEGACY_RON_GLIMMER_BASE_URL.trim_end_matches('/')
+                && e.model.trim() == LEGACY_RON_GLIMMER_MODEL;
+            let untouched = !e.enabled
+                && base == LEGACY_DEFAULT_ESCALATION_BASE_URL.trim_end_matches('/')
+                && e.model.trim().is_empty();
+            if ron_only || untouched {
+                e.enabled = true;
+                if e.display_name.is_none() {
+                    e.display_name = Some(DEFAULT_ESCALATION_LABEL.into());
+                }
+                e.base_url = DEFAULT_ESCALATION_BASE_URL.into();
+                e.model = DEFAULT_ESCALATION_MODEL.into();
+                // The router has no auth of its own; the ron key was only for
+                // the direct endpoint.
+                if e.api_key_env.as_deref().map(str::trim) == Some("STRATA_API_KEY") {
+                    e.api_key_env = None;
+                }
+                // Sticky routing: once a chat escalates, its follow-ups stay on
+                // the router instead of dropping back to the primary model.
+                e.sticky_after_escalation = true;
+                // Glimmer answers at low effort; the old "high" default burned
+                // the small budget on reasoning and returned empty content.
+                if e.default_reasoning_effort.trim().is_empty()
+                    || e.default_reasoning_effort == "high"
+                {
+                    e.default_reasoning_effort = "low".into();
+                }
+                e.reasoning_effort_in_template_kwargs = true;
+            }
+            self.version = 16;
         }
     }
 
@@ -857,28 +911,28 @@ pub struct EscalationConfig {
 impl Default for EscalationConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            display_name: None,
-            base_url: "http://localhost:8001/v1".into(),
+            enabled: true,
+            display_name: Some(DEFAULT_ESCALATION_LABEL.into()),
+            base_url: DEFAULT_ESCALATION_BASE_URL.into(),
             chat_path: "/chat/completions".into(),
             models_path: "/models".into(),
-            model: String::new(),
+            model: DEFAULT_ESCALATION_MODEL.into(),
             api_key_env: None,
             api_key: None,
             supports_images: true,
             reasoning_effort_param: Some("reasoning_effort".into()),
             reasoning_effort_levels: vec!["low".into(), "medium".into(), "high".into()],
-            default_reasoning_effort: "high".into(),
+            default_reasoning_effort: "low".into(),
             pin_effort_per_session: true,
             sanitize_tool_call_args: true,
             max_tokens: 8192,
             retry_max_tokens: 16384,
-            connect_timeout_ms: 400,
-            first_token_timeout_ms: 2500,
+            connect_timeout_ms: 2500,
+            first_token_timeout_ms: 8000,
             request_timeout_ms: 300_000,
             stream_idle_timeout_ms: 8000,
             supports_return_to_primary_tool: true,
-            reasoning_effort_in_template_kwargs: false,
+            reasoning_effort_in_template_kwargs: true,
             temperature: 1.0,
             top_p: 0.95,
             top_k: 64,
@@ -2118,27 +2172,94 @@ mod tests {
     }
 
     #[test]
+    fn v15_ron_only_glimmer_migrates_to_the_router_with_sticky_routing() {
+        // The pre-router config: direct ron endpoint, ron key, sticky on.
+        let mut cfg = Config::default();
+        cfg.version = 15;
+        cfg.backends.escalation.enabled = true;
+        cfg.backends.escalation.base_url = LEGACY_RON_GLIMMER_BASE_URL.into();
+        cfg.backends.escalation.model = LEGACY_RON_GLIMMER_MODEL.into();
+        cfg.backends.escalation.api_key_env = Some("STRATA_API_KEY".into());
+        cfg.backends.escalation.sticky_after_escalation = false;
+        cfg.backends.escalation.default_reasoning_effort = "high".into();
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        let e = &cfg.backends.escalation;
+        assert_eq!(e.base_url, DEFAULT_ESCALATION_BASE_URL);
+        assert_eq!(e.model, DEFAULT_ESCALATION_MODEL);
+        assert_eq!(e.display_name.as_deref(), Some(DEFAULT_ESCALATION_LABEL));
+        assert_eq!(e.api_key_env, None, "the router needs no key of its own");
+        assert!(e.sticky_after_escalation, "sticky routing stays on");
+        assert_eq!(e.default_reasoning_effort, "low");
+        assert!(e.reasoning_effort_in_template_kwargs);
+
+        // An untouched v15 placeholder also becomes the router default.
+        let mut untouched = Config::default();
+        untouched.version = 15;
+        untouched.backends.escalation.enabled = false;
+        untouched.backends.escalation.base_url = LEGACY_DEFAULT_ESCALATION_BASE_URL.into();
+        untouched.backends.escalation.model.clear();
+        untouched.migrate();
+        assert_eq!(untouched.backends.escalation.base_url, DEFAULT_ESCALATION_BASE_URL);
+        assert_eq!(untouched.backends.escalation.model, DEFAULT_ESCALATION_MODEL);
+        assert!(untouched.backends.escalation.enabled);
+
+        // The exact on-disk shape of the old ron-only config parses and migrates.
+        let text = r#"
+version = 15
+[backends.escalation]
+enabled = true
+base_url = "http://100.123.186.87:8080/v1"
+model = "glimmer-gsq-rco-iq2_xs"
+api_key_env = "STRATA_API_KEY"
+sticky_after_escalation = true
+default_reasoning_effort = "low"
+reasoning_effort_in_template_kwargs = true
+"#;
+        let mut parsed: Config = toml::from_str(text).unwrap();
+        parsed.migrate();
+        assert_eq!(parsed.version, CONFIG_VERSION);
+        assert_eq!(parsed.backends.escalation.base_url, DEFAULT_ESCALATION_BASE_URL);
+        assert_eq!(parsed.backends.escalation.model, DEFAULT_ESCALATION_MODEL);
+        assert_eq!(parsed.backends.escalation.api_key_env, None);
+        assert!(parsed.backends.escalation.sticky_after_escalation);
+        assert_eq!(parsed.backends.escalation.default_reasoning_effort, "low");
+        assert!(parsed.validate().is_empty(), "{:?}", parsed.validate());
+
+        // Any other explicit escalation endpoint survives untouched.
+        let mut custom = Config::default();
+        custom.version = 15;
+        custom.backends.escalation.base_url = "http://192.0.2.9:9000/v1".into();
+        custom.backends.escalation.model = "my-model".into();
+        custom.backends.escalation.sticky_after_escalation = false;
+        custom.migrate();
+        assert_eq!(custom.backends.escalation.base_url, "http://192.0.2.9:9000/v1");
+        assert_eq!(custom.backends.escalation.model, "my-model");
+        assert!(!custom.backends.escalation.sticky_after_escalation);
+    }
+
+    #[test]
     fn defaults_describe_the_role_based_routing_pipeline() {
         let cfg = Config::default();
         let e = &cfg.backends.escalation;
-        // Escalation is optional and disabled by default; no model literal.
-        assert!(!e.enabled);
-        assert_eq!(e.display_name, None);
-        assert_eq!(e.model, "");
-        assert_eq!(e.base_url, "http://localhost:8001/v1");
+        // Default escalation is the Glimmer router with sticky routing.
+        assert!(e.enabled);
+        assert_eq!(e.display_name.as_deref(), Some("Glimmer 1.5"));
+        assert_eq!(e.model, "glimmer-1.5-30b");
+        assert_eq!(e.base_url, "http://100.115.202.41:18080/v1");
         assert_eq!(e.chat_path, "/chat/completions");
         assert_eq!(e.models_path, "/models");
         assert_eq!(e.api_key_env, None);
         assert!(e.supports_images);
         assert_eq!(e.reasoning_effort_param.as_deref(), Some("reasoning_effort"));
         assert_eq!(e.reasoning_effort_levels, vec!["low", "medium", "high"]);
-        assert_eq!(e.default_reasoning_effort, "high");
+        assert_eq!(e.default_reasoning_effort, "low");
         assert!(e.pin_effort_per_session);
         assert!(e.sanitize_tool_call_args);
         assert_eq!(e.max_tokens, 8192);
         assert_eq!(e.retry_max_tokens, 16384);
-        assert_eq!(e.connect_timeout_ms, 400);
-        assert_eq!(e.first_token_timeout_ms, 2500);
+        assert_eq!(e.connect_timeout_ms, 2500);
+        assert_eq!(e.first_token_timeout_ms, 8000);
         assert_eq!(e.request_timeout_ms, 300_000);
         assert_eq!(e.stream_idle_timeout_ms, 8000);
         assert!(e.supports_return_to_primary_tool);
@@ -2148,7 +2269,7 @@ mod tests {
         assert_eq!(e.history_cap, 0);
         assert!(e.forward_tools.is_empty(), "default forwards every real tool");
         assert!(e.sticky_after_escalation);
-        assert!(!e.reasoning_effort_in_template_kwargs);
+        assert!(e.reasoning_effort_in_template_kwargs);
         assert!(e.extra_headers.is_empty());
 
         let r = &cfg.routing;
@@ -2313,6 +2434,8 @@ mod tests {
         assert_eq!(backend_label(&p), "mock-primary");
 
         let mut e = EscalationConfig::default();
+        e.display_name = None;
+        e.model.clear();
         assert_eq!(escalation_label(&e), "escalation");
         e.model = "mock-escalation".into();
         assert_eq!(escalation_label(&e), "mock-escalation");
@@ -2429,12 +2552,12 @@ extra_headers = { "X-Priority" = "high" }
     }
 
     #[test]
-    fn old_config_without_escalation_keeps_the_role_disabled() {
+    fn old_config_without_escalation_gets_the_router_default() {
         let text2 = "version = 10\n[backend]\nmodel = \"some-model\"\n";
         let mut parsed: Config = toml::from_str(text2).unwrap();
-        assert!(!parsed.backends.escalation.enabled);
-        assert_eq!(parsed.backends.escalation.base_url, "http://localhost:8001/v1");
-        assert_eq!(parsed.backends.escalation.model, "");
+        assert!(parsed.backends.escalation.enabled);
+        assert_eq!(parsed.backends.escalation.base_url, DEFAULT_ESCALATION_BASE_URL);
+        assert_eq!(parsed.backends.escalation.model, DEFAULT_ESCALATION_MODEL);
         parsed.migrate();
         assert_eq!(parsed.version, CONFIG_VERSION);
         assert_eq!(parsed.backends.primary.model, "some-model");

@@ -1368,6 +1368,7 @@ mod tests {
     fn build_payload_translates_configured_parameters_and_pins_date() {
         let mut cfg = EscalationConfig::default();
         cfg.model = "mock-escalation".into();
+        cfg.reasoning_effort_in_template_kwargs = false;
         let msgs = vec![
             ChatMessage::user("earlier question"),
             ChatMessage::assistant("earlier answer"),
@@ -1935,13 +1936,13 @@ TOOLS ARE ENABLED. escalate_reasoning is available.", Some(&full_tools()), Visio
         let mut st = EscalationState::default();
         let (date, effort) = pin_session(&mut st, &cfg, "2026-12-28", None);
         assert_eq!(date.as_deref(), Some("2026-12-28"));
-        assert_eq!(effort, "high");
+        assert_eq!(effort, "low");
         // Next day / changed config: still the pinned session values.
         let mut cfg2 = cfg.clone();
-        cfg2.default_reasoning_effort = "low".into();
+        cfg2.default_reasoning_effort = "high".into();
         let (date2, effort2) = pin_session(&mut st, &cfg2, "2026-12-29", None);
         assert_eq!(date2.as_deref(), Some("2026-12-28"));
-        assert_eq!(effort2, "high");
+        assert_eq!(effort2, "low");
         // Volatile date pinning disabled: no date sent.
         let mut cfg3 = cfg.clone();
         cfg3.pin_session_date = false;

@@ -936,8 +936,8 @@ mod tests {
         assert_eq!(decide(&cfg, &esc, &raw(Some("none"), Some(0.99), None)).tool_tier, Some(ToolTier::None));
         // effort accepts only configured levels, else the default.
         assert_eq!(decide(&cfg, &esc, &raw(None, None, Some("low"))).initial_effort.as_deref(), Some("low"));
-        assert_eq!(decide(&cfg, &esc, &raw(None, None, Some("deep"))).initial_effort.as_deref(), Some("high"));
-        assert_eq!(decide(&cfg, &esc, &raw(None, None, None)).initial_effort.as_deref(), Some("high"));
+        assert_eq!(decide(&cfg, &esc, &raw(None, None, Some("deep"))).initial_effort.as_deref(), Some("low"));
+        assert_eq!(decide(&cfg, &esc, &raw(None, None, None)).initial_effort.as_deref(), Some("low"));
         // Configurable threshold is honored.
         let mut c2 = cfg.clone();
         c2.full_tools_promote_prob = 0.9;
@@ -1190,7 +1190,7 @@ mod tests {
         assert_eq!(rep.action, GateAction::Primary);
         // Errored tier defaults to full; an unknown effort falls back to the default.
         assert_eq!(rep.result.tool_tier, Some(ToolTier::Full));
-        assert_eq!(rep.result.initial_effort.as_deref(), Some("high"));
+        assert_eq!(rep.result.initial_effort.as_deref(), Some("low"));
         let _ = handle.join();
     }
 }
