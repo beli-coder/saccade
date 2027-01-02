@@ -193,7 +193,7 @@ impl Default for Config {
 }
 
 /// Bumped when defaults that existing config files already spell out change.
-pub const CONFIG_VERSION: u32 = 16;
+pub const CONFIG_VERSION: u32 = 17;
 
 /// Shipped `needs_escalation` question through config v14. Replaced by the
 /// v15 default only when unchanged.
@@ -481,6 +481,19 @@ impl Config {
                 e.reasoning_effort_in_template_kwargs = true;
             }
             self.version = 16;
+        }
+        if self.version < 17 {
+            // Version 16 -> 17: the 400 ms breaker probe timeout was tuned
+            // for a millisecond-latency tailnet router. A public HTTPS
+            // endpoint (Cloudflare + TLS + WAN) can take ~500 ms just to
+            // answer, so the probe timed out, the breaker opened and the
+            // header showed the escalation backend as offline even though
+            // the Settings endpoint test (20 s timeout) returned 200.
+            // Migrate only the old untouched 400 ms default.
+            if self.routing.breaker.probe_timeout_ms == 400 {
+                self.routing.breaker.probe_timeout_ms = 3000;
+            }
+            self.version = 17;
         }
     }
 
@@ -1055,7 +1068,11 @@ impl Default for BreakerConfig {
             open_cooldown_ms: 5000,
             max_cooldown_ms: 30_000,
             probe_interval_ms: 5000,
-            probe_timeout_ms: 400,
+            // Long enough for a public HTTPS endpoint behind a CDN/tunnel:
+            // DNS + TLS + WAN round trip is easily 300-600 ms, while a
+            // tailnet router answers in 1 ms. A 400 ms probe timed out on a
+            // healthy public endpoint, opening the breaker ("offline" pill).
+            probe_timeout_ms: 3000,
         }
     }
 }
@@ -2239,6 +2256,25 @@ reasoning_effort_in_template_kwargs = true
     }
 
     #[test]
+    fn v16_breaker_probe_timeout_migrates_for_public_https_endpoints() {
+        // The old 400 ms probe default timed out against a healthy public
+        // HTTPS endpoint (~476 ms fresh connect+TLS) and the breaker opened.
+        let mut cfg = Config::default();
+        cfg.version = 16;
+        cfg.routing.breaker.probe_timeout_ms = 400;
+        cfg.migrate();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.routing.breaker.probe_timeout_ms, 3000);
+
+        // An explicit non-default value survives.
+        let mut custom = Config::default();
+        custom.version = 16;
+        custom.routing.breaker.probe_timeout_ms = 900;
+        custom.migrate();
+        assert_eq!(custom.routing.breaker.probe_timeout_ms, 900);
+    }
+
+    #[test]
     fn defaults_describe_the_role_based_routing_pipeline() {
         let cfg = Config::default();
         let e = &cfg.backends.escalation;
@@ -2286,7 +2322,7 @@ reasoning_effort_in_template_kwargs = true
         assert_eq!(b.open_cooldown_ms, 5000);
         assert_eq!(b.max_cooldown_ms, 30000);
         assert_eq!(b.probe_interval_ms, 5000);
-        assert_eq!(b.probe_timeout_ms, 400);
+        assert_eq!(b.probe_timeout_ms, 3000);
 
         let d = &r.decision;
         assert!(!d.enabled);
