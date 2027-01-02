@@ -20,6 +20,7 @@ pub enum FailReason {
     CircuitOpen,
     ConnectRefused,
     NetworkUnreachable,
+    TlsFailed,
     DnsFailed,
     ConnectTimeout,
     FirstTokenTimeout,
@@ -29,7 +30,7 @@ pub enum FailReason {
 
 impl FailReason {
     pub fn is_hard_network_error(self) -> bool {
-        matches!(self, Self::ConnectRefused | Self::NetworkUnreachable | Self::DnsFailed)
+        matches!(self, Self::ConnectRefused | Self::NetworkUnreachable | Self::TlsFailed | Self::DnsFailed)
     }
 
     /// Stable snake_case token for logs and UI (`http_5xx` carries the code).
@@ -38,6 +39,7 @@ impl FailReason {
             Self::CircuitOpen => "circuit_open",
             Self::ConnectRefused => "connect_refused",
             Self::NetworkUnreachable => "network_unreachable",
+            Self::TlsFailed => "tls_failed",
             Self::DnsFailed => "dns_failed",
             Self::ConnectTimeout => "connect_timeout",
             Self::FirstTokenTimeout => "first_token_timeout",
@@ -364,16 +366,34 @@ pub fn classify_transport_error(e: &reqwest::Error) -> FailReason {
     if e.is_timeout() {
         return FailReason::ConnectTimeout;
     }
-    let text = format!("{e:?} {e}").to_ascii_lowercase();
+    classify_transport_text(&format!("{e:?} {e}"))
+}
+
+/// Keyword classifier over a transport error's rendered text. Kept separate so
+/// the mapping can be unit-tested without constructing a `reqwest::Error`.
+pub fn classify_transport_text(text: &str) -> FailReason {
+    let text = text.to_ascii_lowercase();
     if text.contains("refused") {
         return FailReason::ConnectRefused;
     }
     if text.contains("dns") || text.contains("resolve") || text.contains("lookup") {
         return FailReason::DnsFailed;
     }
+    if text.contains("tls")
+        || text.contains("certificate")
+        || text.contains("handshake")
+        || text.contains("fatal alert")
+        || text.contains("invalid message")
+        || text.contains("corrupt message")
+        || text.contains("wrong version")
+    {
+        return FailReason::TlsFailed;
+    }
     if text.contains("unreachable") || text.contains("no route") || text.contains("network") {
         return FailReason::NetworkUnreachable;
     }
+    // Unknown transport failures (an odd TLS error, a reset) are reported as
+    // "connect_refused" for UI brevity — never silently treated as healthy.
     FailReason::ConnectRefused
 }
 
@@ -386,21 +406,25 @@ pub fn classify_status(status: u16) -> Option<FailReason> {
     }
 }
 
-/// Split a URL host into `(host, port, default_port)` for resolution.
+/// Split a URL host into `(host, port)` for resolution. The default port is
+/// scheme-aware: an https URL without an explicit port must resolve to :443,
+/// never :80 (the pinned address is the destination port for the pinned
+/// client, so using 80 sends the TLS handshake to the plain-HTTP listener).
 fn host_port(url: &str) -> Option<(String, u16)> {
-    let rest = url.split("://").nth(1)?;
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
     let authority = rest.split('/').next()?;
     let hostport = authority.rsplit('@').next()?;
     if hostport.starts_with('[') {
         // IPv6 literal: [::1]:8080
         let end = hostport.find(']')?;
         let host = hostport[..=end].to_string();
-        let port = hostport[end + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(80);
+        let port = hostport[end + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
         return Some((host, port));
     }
     match hostport.rsplit_once(':') {
         Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
-        None => Some((hostport.to_string(), 80)),
+        None => Some((hostport.to_string(), default_port)),
     }
 }
 
@@ -410,7 +434,16 @@ pub fn resolve_host(url: &str) -> Option<SocketAddr> {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         return Some(SocketAddr::new(ip, port));
     }
-    (host.as_str(), port).to_socket_addrs().ok()?.next()
+    // Pinning a single address means we lose the OS happy-eyeballs race that
+    // reqwest's normal resolver (and the Settings endpoint test) gets. Prefer
+    // an IPv4 address when one exists: a broken/half-routed IPv6 path then
+    // cannot make the breaker look offline while plain requests succeed.
+    let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().ok()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.first().copied())
 }
 
 /// Stop flag for the background probe task.
@@ -646,7 +679,11 @@ mod tests {
     #[test]
     fn host_port_parsing_and_classification() {
         assert_eq!(host_port("http://127.0.0.1:8080/v1").unwrap(), ("127.0.0.1".into(), 8080));
-        assert_eq!(host_port("https://host.example/v1/models").unwrap(), ("host.example".into(), 80));
+        assert_eq!(host_port("https://host.example/v1/models").unwrap(), ("host.example".into(), 443));
+        assert_eq!(host_port("https://host.example:8443/v1/models").unwrap(), ("host.example".into(), 8443));
+        assert_eq!(host_port("http://host.example/v1/models").unwrap(), ("host.example".into(), 80));
+        assert_eq!(host_port("https://[2001:db8::1]/v1/models").unwrap(), ("[2001:db8::1]".into(), 443));
+        assert_eq!(resolve_host("https://127.0.0.1/v1").unwrap(), "127.0.0.1:443".parse().unwrap());
         assert_eq!(host_port("http://[::1]:9000/x").unwrap(), ("[::1]".into(), 9000));
         assert_eq!(resolve_host("http://127.0.0.1:9/v1").unwrap(), "127.0.0.1:9".parse().unwrap());
         assert!(classify_status(500) == Some(FailReason::Http5xx(500)));
@@ -654,6 +691,22 @@ mod tests {
         assert!(FailReason::ConnectRefused.is_hard_network_error());
         assert!(!FailReason::ConnectTimeout.is_hard_network_error());
         assert_eq!(FailReason::Http5xx(503).log_token(), "http_5xx_503");
+        assert_eq!(classify_transport_text("tcp connect error: connection refused (os error 111)"), FailReason::ConnectRefused);
+        assert_eq!(classify_transport_text("tls handshake eof"), FailReason::TlsFailed);
+        assert_eq!(classify_transport_text("dns error: failed to lookup address"), FailReason::DnsFailed);
+        assert_eq!(classify_transport_text("no route to host"), FailReason::NetworkUnreachable);
+    }
+
+    #[test]
+    fn https_default_port_is_443_so_pinned_client_reaches_tls_listener() {
+        // Regression: the pin fed the resolved SocketAddr straight to the
+        // client, so an https URL without an explicit port was pinned to :80
+        // and every probe hit the plain-HTTP listener.
+        let (host, port) = host_port("https://inference.clayton.engineer/v1/models").unwrap();
+        assert_eq!(host, "inference.clayton.engineer");
+        assert_eq!(port, 443);
+        let (host, port) = host_port("https://inference.clayton.engineer:443/v1").unwrap();
+        assert_eq!((host.as_str(), port), ("inference.clayton.engineer", 443));
     }
 
     #[test]

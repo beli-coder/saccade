@@ -60,6 +60,7 @@ pub fn human_phrase(raw: &str) -> String {
         .filter(|part| !part.is_empty())
         .map(|part| match part {
             "connect_refused" => "connection refused".to_string(),
+            "tls_failed" => "TLS handshake failed".to_string(),
             "connect_timeout" => "connection timed out".to_string(),
             "first_token_timeout" => "no first token in time".to_string(),
             "request_timeout" | "stream_idle_timeout" => "timed out".to_string(),
